@@ -8,7 +8,7 @@ export interface TimelineTrack { id: string; type: TrackKind; name: string; mute
 import { evaluateKeyframes } from '../types/timeline';
 import { effectsOf, newEffect } from '../utils/effects';
 import { toPreset } from '../utils/effectPresets';
-import type { CustomEffectPreset } from '../types/projectFile';
+import type { CustomEffectPreset, CustomCaptionPreset } from '../types/projectFile';
 import type { VideoEffectConfig, EffectPreset } from '../types/editor';
 import { neighbours, speedOf, trimClip as trimmed, type Edge } from '../utils/trim';
 import { shiftClip, shiftClips } from '../utils/captionEdit';
@@ -30,6 +30,7 @@ interface TimelineStore extends Snapshot {
   addCaptions:(captions:TimelineClipState[],from:number,to:number)=>void; editClips:(change:(clips:TimelineClipState[])=>TimelineClipState[])=>void; previewShift:(base:Snapshot,ids:ReadonlySet<string>,offset:number)=>void; commitPreview:(base:Snapshot)=>void; previewProperties:(id:string,patch:Partial<TimelineClipState>)=>void;
   addClipEffect:(clipId:string,preset:EffectPreset|CustomEffectPreset)=>void; addEffectClip:(preset:EffectPreset|CustomEffectPreset,startTime:number)=>void;
   customEffectPresets:CustomEffectPreset[]; saveEffectPreset:(clipId:string,name:string)=>void; renameEffectPreset:(presetId:string,name:string)=>void; deleteEffectPreset:(presetId:string)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
+  customCaptionPresets: CustomCaptionPreset[]; saveCustomCaptionPreset:(name:string,sourceClipId:string)=>void; renameCustomCaptionPreset:(id:string,name:string)=>void; deleteCustomCaptionPreset:(id:string)=>void; applyCustomCaptionPreset:(id:string,target:'selected'|'all-subtitles')=>void;
   clipboard: TimelineClipState|null; copySelected:()=>void; paste:()=>void; duplicateSelected:()=>void; freezeFrame:(seconds?:number)=>void;
   setTransformValue:(id:string,prop:TransformKeyframeProperty,value:number)=>void; deleteSelected: () => void;
   undo: () => void; redo: () => void; canUndo: () => boolean; canRedo: () => boolean;
@@ -104,7 +105,11 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
         const start=freeStart(s.clips,track.id,Math.max(0,startTime),duration);
         return {tracks:s.tracks.includes(track)?s.tracks:[...s.tracks,track],clips:[...s.clips,{id,trackId:track.id,type:'effect',src:'',name:preset.name,startTime:start,duration,inPoint:0,outPoint:duration,transform:{x:0,y:0,scale:1,rotation:0,opacity:1},effects:effectsFrom(preset),color:'#6B3FA0'}]};});
       set({selectedClipId:id}); },
-    customEffectPresets: [],
+    customEffectPresets: [], customCaptionPresets: [],
+    saveCustomCaptionPreset: (name, sourceClipId) => { const c=get().clips.find(x=>x.id===sourceClipId); if(!c||c.type!=='text'||!name.trim())return; const now=new Date().toISOString(); const s:any=c.textStyle??{}; set(x=>({customCaptionPresets:[...x.customCaptionPresets,{id:crypto.randomUUID(),name:name.trim(),createdAt:now,updatedAt:now,badgeHex:s.color??'#00C4CC',yOffsetPx:c.transform.y,style:{fontFamily:s.fontFamily??'Kantumruy Pro',fontSize:s.fontSize??42,color:s.color??'#F4F4F6',strokeColor:s.strokeColor??'#0F0F12',strokeWidth:s.stroke??2,inAnim:'fade',outAnim:'fade',loopAnim:'none',animDurationSec:.2,karaokeHighlight:!!s.karaokeHighlight},karaokeHighlightColor:s.secondaryColor}] } as any)); },
+    renameCustomCaptionPreset: (id,name) => { if(name.trim())set(s=>({customCaptionPresets:s.customCaptionPresets.map(p=>p.id===id?{...p,name:name.trim(),updatedAt:new Date().toISOString()}:p)})); },
+    deleteCustomCaptionPreset: id => set(s=>({customCaptionPresets:s.customCaptionPresets.filter(p=>p.id!==id)})),
+    applyCustomCaptionPreset: (id,target) => { const p=get().customCaptionPresets.find(x=>x.id===id); if(!p)return; get().editClips(list=>list.map(c=>(c.type==='text'&&(target==='all-subtitles'||c.id===get().selectedClipId)?({...c,textStyle:{...c.textStyle,...p.style},transform:{...c.transform,y:p.yOffsetPx??c.transform.y}} as any):c))); },
     // presets are saved with the project but are not timeline edits, so Undo leaves them alone
     saveEffectPreset: (clipId,name) => { const clip=get().clips.find(c=>c.id===clipId); const effects=clip?effectsOf(clip):[]; if(!name.trim()||!effects.length)return; set(s=>({customEffectPresets:[...s.customEffectPresets,toPreset(name,effects)]})); },
     renameEffectPreset: (presetId,name) => { if(name.trim())set(s=>({customEffectPresets:s.customEffectPresets.map(p=>p.id===presetId?{...p,name:name.trim()}:p)})); },
