@@ -19,6 +19,13 @@ contextBridge.exposeInMainWorld('kdmv', {
   saveRecording: (data) => ipcRenderer.invoke('record:save', data),
   openProjectPath: (filePath) => ipcRenderer.invoke('project:open-path', filePath),
   ffmpegStatus: () => ipcRenderer.invoke('system:ffmpeg'),
+  checkRequirements: () => ipcRenderer.invoke('setup:check'),
+  installRequirement: (id) => ipcRenderer.invoke('setup:install', id),
+  onSetupProgress: (callback) => {
+    const l = (_, line) => callback(line);
+    ipcRenderer.on('setup:progress', l);
+    return () => ipcRenderer.removeListener('setup:progress', l);
+  },
   deviceProfile: (forceRefresh) => ipcRenderer.invoke('system:device-profile', forceRefresh),
   pickMedia: () => ipcRenderer.invoke('media:pick'),
   getPathForFile: (file) => webUtils.getPathForFile(file),

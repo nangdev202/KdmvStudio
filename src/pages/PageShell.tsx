@@ -18,7 +18,7 @@ export function PageShell({ title, children }: { title: string; children: ReactN
         <button className="brand brand-link" onClick={() => go('home')}>
           <div className="brandmark">K</div>
           <span>
-            KDMV <b>CUT</b>
+            Kdmv<b>Studio</b>
           </span>
         </button>
         <nav className="page-nav">

@@ -1,3 +1,4 @@
+import { OPEN_SETUP } from '../components/SetupScreen';
 import { useCallback, useEffect, useState } from 'react';
 import {
   Captions,
@@ -792,8 +793,11 @@ export function SettingsPage() {
                       <h2>Device Hardware &amp; Performance</h2>
                       {deviceInfo && <span className="stg-tier-pill">{deviceInfo.tier.toUpperCase()} TIER</span>}
                     </div>
-                    <p>KdmvCut automatically scales threads, GPU encoding, and concurrency to match your hardware.</p>
+                    <p>KdmvStudio automatically scales threads, GPU encoding, and concurrency to match your hardware.</p>
                   </div>
+                  <button className="ui-btn ui-btn-secondary" style={{ padding: '0 12px' }} onClick={() => window.dispatchEvent(new Event(OPEN_SETUP))}>
+                    Check requirements
+                  </button>
                 </header>
 
                 {deviceInfo ? (

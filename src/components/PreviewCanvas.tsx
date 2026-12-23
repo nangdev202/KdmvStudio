@@ -283,7 +283,7 @@ export function PreviewCanvas({
           playbackSpeed={playbackSpeed}
         />
       ))}
-      <div className="watermark">KDMV CUT</div>
+      <div className="watermark">KdmvStudio</div>
       <SafeZone ratio={ratio} />
       {selected && <MaskGizmoOverlay clipId={selected} />}
     </div>

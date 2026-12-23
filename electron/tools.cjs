@@ -3,13 +3,20 @@ const fs = require('fs');
 const path = require('path');
 const root = path.join(__dirname, '..');
 
-/** The project's own .venv when there is one, so nothing has to be installed system-wide. */
-function pythonBinary(base = root) {
+// Environment the app creates for itself from the requirements screen
+let managed = null;
+const setManagedEnv = dir => { managed = dir; };
+const inEnv = dir => process.platform === 'win32' ? path.join(dir, 'Scripts', 'python.exe') : path.join(dir, 'bin', 'python');
+
+/** KDMV_PYTHON, the project's .venv or the app's environment, if any of them exists. */
+function ownPython(base = root) {
   if (process.env.KDMV_PYTHON) return process.env.KDMV_PYTHON;
-  const local = process.platform === 'win32'
-    ? path.join(base, '.venv', 'Scripts', 'python.exe')
-    : path.join(base, '.venv', 'bin', 'python');
-  return fs.existsSync(local) ? local : 'python3';
+  return [path.join(base, '.venv'), managed].filter(Boolean).map(inEnv).find(file => fs.existsSync(file)) ?? null;
+}
+
+/** The app's own Python when there is one, so nothing has to be installed system-wide. */
+function pythonBinary(base = root) {
+  return ownPython(base) ?? (process.platform === 'win32' ? 'python' : 'python3');
 }
 
 function findExecutable(envKey, binaryName) {
@@ -56,8 +63,11 @@ function ffprobeBinary() {
 
 module.exports = {
   pythonBinary,
+  ownPython,
+  setManagedEnv,
+  managedEnv: () => managed,
   ffmpegBinary,
   ffprobeBinary,
   script: name => path.join(root, 'scripts', name),
-  SETUP: 'In the project folder run: python3 -m venv .venv && .venv/bin/pip install -r scripts/requirements.txt',
+  SETUP: 'Open Settings and choose Check requirements to install what is missing.',
 };

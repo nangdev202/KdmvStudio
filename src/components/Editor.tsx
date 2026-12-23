@@ -322,7 +322,7 @@ export function Editor() {
           <button className="brand brand-link" title="Home" onClick={() => go('home')}>
             <div className="brandmark">K</div>
             <span>
-              KDMV <b>CUT</b>
+              Kdmv<b>Studio</b>
             </span>
           </button>
 

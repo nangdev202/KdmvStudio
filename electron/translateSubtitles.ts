@@ -36,7 +36,7 @@ async function translateLine(
   )}&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(clean)}`;
   let res: Response;
   try {
-    res = await fetchImpl(url, { headers: { 'User-Agent': 'KdmvCut/1.0' } });
+    res = await fetchImpl(url, { headers: { 'User-Agent': 'KdmvStudio/1.0' } });
   } catch (error) {
     throw new Error(`Could not reach the translation service: ${error instanceof Error ? error.message : String(error)}`);
   }

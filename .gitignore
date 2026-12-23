@@ -13,3 +13,7 @@ node_modules/
 .venv/
 __pycache__/
 *.pyc
+
+# Installer output
+/release/
+.npm-cache/

@@ -8,6 +8,9 @@ declare global {
       openProjectPath(filePath: string): Promise<OpenResult>;
       saveProject(payload: { project: unknown; filePath?: string }): Promise<SaveResult>;
       saveProjectAs(payload: { project: unknown }): Promise<SaveResult>;
+      checkRequirements(): Promise<Array<{ id: string; label: string; use: string; ok: boolean; detail: string; canInstall: boolean; needs?: string }>>;
+      installRequirement(id: string): Promise<{ ok: boolean; error?: string }>;
+      onSetupProgress(callback: (line: string) => void): () => void;
       ffmpegStatus(): Promise<{ installed: boolean; version?: string; canDrawText?: boolean; path?: string }>;
       deviceProfile(forceRefresh?: boolean): Promise<{
         cpuModel: string;

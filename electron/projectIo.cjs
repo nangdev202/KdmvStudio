@@ -44,7 +44,7 @@ async function save(win, project, filePath) {
   if (!filePath) {
     const r = await getDialog().showSaveDialog(win, {
       defaultPath: 'Untitled.capproj',
-      filters: [{ name: 'KDMV Project', extensions: ['capproj'] }],
+      filters: [{ name: 'KdmvStudio Project', extensions: ['capproj'] }],
     });
     if (r.canceled) return { ok: false };
     filePath = r.filePath;
@@ -69,7 +69,7 @@ function read(filePath) {
 async function open(win) {
   const r = await getDialog().showOpenDialog(win, {
     properties: ['openFile'],
-    filters: [{ name: 'KDMV Project', extensions: ['capproj'] }],
+    filters: [{ name: 'KdmvStudio Project', extensions: ['capproj'] }],
   });
   if (r.canceled) return { ok: false };
   return read(r.filePaths[0]);

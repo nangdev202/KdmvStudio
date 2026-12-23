@@ -2536,3 +2536,5 @@ body,.app{background:var(--bg-app);color:var(--text-main);font-family:Inter,'Not
   outline: none;
   width: 190px;
 }
+
+.setup-screen{position:fixed;z-index:1000;inset:0;display:grid;place-items:center;overflow:auto;padding:24px;background:var(--bg-app);color:var(--text-main)}.setup-card{width:min(520px,100%);background:var(--bg-panel);border:1px solid var(--border-subtle);border-radius:12px;padding:24px}.setup-card h2{margin:0 0 4px}.setup-muted{color:var(--text-muted);display:flex;align-items:center;gap:8px}.setup-row{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--border-subtle)}.setup-row>div{flex:1;display:grid;gap:2px;min-width:0}.setup-row small{color:var(--text-muted)}.setup-ok{color:var(--accent)}.setup-missing{color:#F59E0B}.setup-log{font:11px ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:90px;overflow:auto}.setup-card footer{display:flex;justify-content:flex-end;gap:8px;padding-top:16px;border-top:1px solid var(--border-subtle)}.setup-card .ui-btn{padding:0 12px}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified AI Khmer Video Translator & Dubbing worker for KdmvCut.
+"""Unified AI Khmer Video Translator & Dubbing worker for KdmvStudio.
 
 Reads a JSON payload file (`--payload <path>`) and streams JSON-lines events to stdout:
   {"type": "progress", "percent": 0..100, "message": "..."}
@@ -231,7 +231,7 @@ def extract_audio_to_wav(
     ffmpeg = find_ffmpeg(ffmpeg_bin)
     if not ffmpeg:
         raise RuntimeError(
-            "FFmpeg is not installed or not found on PATH. Install FFmpeg and restart KdmvCut."
+            "FFmpeg is not installed or not found on PATH. Install FFmpeg and restart KdmvStudio."
         )
 
     src = Path(video_path).resolve()
@@ -1347,7 +1347,7 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="KdmvCut AI Translator Studio worker")
+    parser = argparse.ArgumentParser(description="KdmvStudio AI Translator Studio worker")
     parser.add_argument("--action", required=True, choices=["probe", "transcribe", "translate", "tts_preview", "dub_all", "mix_audio", "export"])
     parser.add_argument("--payload", required=True, help="Path to JSON payload file")
     args = parser.parse_args()

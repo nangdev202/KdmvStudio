@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net } = require('electron');
+const { pathToFileURL } = require('url');
 const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
@@ -15,6 +16,12 @@ const { getDeviceProfile } = require('./deviceProfile.cjs');
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
+// Lets the Windows taskbar show our window icon instead of Electron's
+app.setAppUserModelId('com.kdmv.kdmvstudio');
+
+// Keep using the data folder from before the rename, so projects and settings are not lost
+const oldUserData = path.join(app.getPath('appData'), 'kdmv-cut');
+if (fs.existsSync(oldUserData)) app.setPath('userData', oldUserData);
 
 ipcMain.handle('cutout:save', (_e, data) => {
   const folder = path.join(app.getPath('userData'), 'cutouts');
@@ -33,6 +40,14 @@ ipcMain.handle('record:save', (_e, data) => {
 });
 const { ffmpegStatus } = require('./system.cjs');
 ipcMain.handle('system:ffmpeg', () => ffmpegStatus());
+const setup = require('./setup.cjs');
+tools.setManagedEnv(path.join(app.getPath('userData'), 'python-env'));
+ipcMain.handle('setup:check', () => setup.check());
+ipcMain.handle('setup:install', (event, id) =>
+  setup.install(id, (line) => {
+    if (!event.sender.isDestroyed()) event.sender.send('setup:progress', line);
+  })
+);
 ipcMain.handle('system:device-profile', (_e, forceRefresh = false) => getDeviceProfile(Boolean(forceRefresh)));
 ipcMain.handle('project:open-path', (_e, filePath) => {
   if (!/\.capproj$/i.test(filePath)) throw new Error('Not a project file.');
@@ -154,9 +169,23 @@ ipcMain.handle('proxy:clear-cache', async () => {
   return { freedBytes };
 });
 
+// The installed app has no Vite server, so answer its address with the built files.
+// Keeping the same address as development keeps the saved projects list and settings.
+function serveBuiltApp() {
+  const dist = path.join(__dirname, '..', 'dist');
+  protocol.handle('http', (request) => {
+    const url = new URL(request.url);
+    if (url.host !== 'localhost:5173') return net.fetch(request, { bypassCustomProtocolHandlers: true });
+    const file = path.join(dist, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname));
+    if (!file.startsWith(dist + path.sep)) return new Response(null, { status: 403 });
+    return net.fetch(pathToFileURL(file).toString());
+  });
+}
+
 function createWindow() {
   const win = new BrowserWindow({
-    title: 'KdmvCut Studio',
+    title: 'KdmvStudio',
+    icon: path.join(__dirname, '..', 'public', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     width: 1440,
     height: 900,
     minWidth: 1100,
@@ -168,6 +197,7 @@ function createWindow() {
 }
 app.whenReady().then(() => {
   mediaIo.handleScheme();
+  if (app.isPackaged) serveBuiltApp();
   createWindow();
   app.on('activate', () => BrowserWindow.getAllWindows().length === 0 && createWindow());
 });

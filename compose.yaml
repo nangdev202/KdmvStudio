@@ -1,0 +1,31 @@
+services:
+  web:
+    build:
+      context: .
+      target: web
+    ports:
+      - "5173:5173"
+    volumes:
+      - .:/app
+      - web_node_modules:/app/node_modules
+
+  desktop:
+    build:
+      context: .
+      target: desktop
+    environment:
+      DISPLAY: ${DISPLAY}
+    ports:
+      - "127.0.0.1:5173:5173"
+    volumes:
+      - .:/app
+      - desktop_node_modules:/app/node_modules
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${HOME}/Videos:/host-videos
+    ipc: host
+    profiles:
+      - desktop
+
+volumes:
+  web_node_modules:
+  desktop_node_modules:

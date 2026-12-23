@@ -6,6 +6,7 @@ import { HelpPage } from './pages/HelpPage';
 import { useEditorStore } from './store/editorStore';
 import { startAutosave } from './store/useProjectStore';
 import { TemplatesPage } from './pages/TemplatesPage';
+import { SetupScreen } from './components/SetupScreen';
 
 const pages = { templates: TemplatesPage, home: HomePage, editor: Editor, settings: SettingsPage, help: HelpPage };
 
@@ -13,5 +14,5 @@ export function App() {
   const page = useEditorStore(s => s.page);
   useEffect(() => startAutosave(), []);
   const Current = pages[page];
-  return <Current />;
+  return <SetupScreen><Current /></SetupScreen>;
 }
