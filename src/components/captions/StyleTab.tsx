@@ -8,6 +8,7 @@ import { CAPTION_FONTS, CAPTION_STYLE_PRESETS } from '../../types/captionPresets
 import { applyCaptionPresetToClip, getFontCssStack } from '../../utils/captionPresetResolver';
 import { useState } from 'react';
 import { Modal } from '../ui/Modal';
+import { CustomCaptionPresetsList } from './CustomCaptionPresetsList';
 
 interface Props { captions: TimelineClipState[]; targets: ReadonlySet<string>; scope: string; onStatus: (text: string) => void; }
 
@@ -34,7 +35,7 @@ export function StyleTab({ captions, targets, scope, onStatus }: Props) {
       <div className="caption-preset-grid">{CAPTION_STYLE_PRESETS.filter(p=>category==='all'||p.category===category).map(p=><Button key={p.id} className="caption-preset-card" onClick={()=>apply(p.id)}><span style={{color:p.badgeHex,fontFamily:getFontCssStack(p.style.fontFamily)}}>Aa សួស្តី</span>{p.name}</Button>)}</div>
       <Button onClick={()=>setSaving(true)}>Save as Preset</Button>
     </PanelSection>
-    <PanelSection title="Custom"><div className="caption-preset-grid">{customs.map(p=><div className="caption-preset-card" key={p.id}><Button onClick={()=>{useTimelineStore.getState().applyCustomCaptionPreset(p.id,'selected')}}>{p.name}</Button><Button variant="icon" onClick={()=>useTimelineStore.getState().deleteCustomCaptionPreset(p.id)}>×</Button></div>)}</div>{!customs.length&&<p className="muted">No custom caption presets yet.</p>}</PanelSection>
+    <CustomCaptionPresetsList presets={customs} onSave={()=>setSaving(true)} />
     <PanelSection title="Fonts">
       <div className="preset-row">{(['all','khmer','latin'] as const).map(s=><Button key={s} variant={script===s?'primary':'secondary'} onClick={()=>setScript(s)}>{s[0].toUpperCase()+s.slice(1)}</Button>)}</div>
       <div className="caption-font-grid">{CAPTION_FONTS.filter(f=>script==='all'||f.script===script||f.script==='both').map(f=><Button key={f.family} variant={first?.fontFamily===f.family?'primary':'secondary'} onClick={()=>font(f.family)}><span style={{fontFamily:f.fallbackCss}}>សួស្តី / Hello</span>{f.label}</Button>)}</div>
