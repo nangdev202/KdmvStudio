@@ -6,6 +6,7 @@ import type { TimelineClipState } from '../types/editor';
 import { speedOf, type Edge } from '../utils/trim';
 import { mediaKind } from '../utils/media';
 import { Waveform } from './Waveform';
+import { getAudioRoleBadgeMeta } from '../utils/audioRoleBadge';
 
 /** How much source the clip has to trim back into. */
 function sourceLength(clip: TimelineClipState) {
@@ -17,6 +18,9 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
   const zoom = useTimelineStore(s => s.zoom);
   const selected = useTimelineStore(s => s.selectedClipId === clip.id);
   const locked = useTimelineStore(s => !!s.tracks.find(t => t.id === clip.trackId)?.locked);
+  const track = useTimelineStore(s => s.tracks.find(t => t.id === clip.trackId));
+  const showRole = !!track && (clip.type === 'audio' || (clip.type === 'video' && mediaKind(clip.src) !== 'image'));
+  const roleMeta = showRole && track ? getAudioRoleBadgeMeta(track, clip) : null;
   const [trimming, setTrimming] = useState(false);
   const grab = useRef(0);
   const select = () => { useTimelineStore.getState().selectClip(clip.id); useEditorStore.getState().selectClip(clip.id); };
@@ -57,7 +61,8 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
       const box = e.currentTarget.parentElement?.getBoundingClientRect();
       if (box && e.clientX) useTimelineStore.getState().moveClip(clip.id, Math.max(0, (e.clientX - grab.current - box.left) / zoom));
     }}>
-    <b>{clip.name}</b>
+    {roleMeta && <span title={`${roleMeta.label}: ${clip.name}`} style={{ opacity:track?.muted?.5:1, position:'absolute', top:3, left:4, height:19, padding:'0 5px', display:'inline-flex', alignItems:'center', border:`1px solid ${roleMeta.borderHex}`, background:roleMeta.bgHex, color:roleMeta.textHex, borderRadius:4, fontSize:10, lineHeight:'18px', whiteSpace:'nowrap', pointerEvents:'none', zIndex:2 }}>{clip.duration * zoom < 76 ? roleMeta.shortLabel : roleMeta.label}</span>}
+    <b style={{ marginTop: roleMeta ? 20 : undefined }}>{clip.name}</b>
     <small>{clip.type === 'audio' ? '♪ waveform' : clip.type === 'text' ? 'Aa title card' : clip.type === 'effect' ? '✦ effect' : `${clip.duration.toFixed(1)}s`}</small>
     {selected && <div className="clip-keyframes">{(clip.transform.keyframes ?? []).map(k =>
       <i key={k.id} title={`${k.property} ${k.time.toFixed(2)}s`} style={{ left: `${(k.time / clip.duration) * 100}%` }}
