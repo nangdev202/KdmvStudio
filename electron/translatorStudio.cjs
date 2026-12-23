@@ -125,7 +125,7 @@ function cancelAllJobs() {
 function runAction(sender, userDataDir, action, payload = {}, ai) {
   const senderId = sender.id;
   // Allow fast probe/tts_preview alongside or sequentially, cancel overlapping long jobs cleanly
-  const isLongJob = ['transcribe', 'translate', 'dub_all', 'export', 'mix_audio'].includes(action);
+  const isLongJob = ['transcribe', 'translate', 'dub_all', 'export', 'mix_audio', 'detect_voices'].includes(action);
   if (isLongJob && activeJobs.has(senderId)) {
     return Promise.reject(new Error('Another translator task is already running. Cancel it first.'));
   }

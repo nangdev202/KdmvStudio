@@ -46,6 +46,9 @@ interface TranslatorStore {
     patch: { status: string; audioPath?: string | null; audioDurationSec?: number; appliedSpeed?: number }
   ) => void;
   setSelectedIndex: (index: number | null) => void;
+  setSpeaker: (index: number, speaker: TranslatorSegment['speaker']) => void;
+  /** Voice detection: lines keep the sound they have until voices are generated again. */
+  applySpeakers: (speakers: Array<{ index: number; speaker: TranslatorSegment['speaker'] }>) => void;
   patchSettings: (patch: Partial<TranslatorSettings>, persist?: boolean) => void;
   hydrateConfig: () => Promise<void>;
   setActiveTab: (tab: TranslatorTab) => void;
@@ -61,7 +64,7 @@ interface TranslatorStore {
 
 const DEFAULT_SETTINGS: TranslatorSettings = {
   sourceLanguage: 'auto',
-  asrModel: 'small',
+  asrModel: 'large-v3',
   geminiModel: DEFAULT_GEMINI_MODEL,
   batchSize: 25,
   ttsProvider: 'voxcpm2',
@@ -189,6 +192,15 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
       segments: s.segments.map((seg) => (seg.index === index ? { ...seg, ...patch } : seg)),
     })),
   setSelectedIndex: (selectedIndex) => set({ selectedIndex }),
+  setSpeaker: (index, speaker) =>
+    set((s) => ({
+      segments: s.segments.map((seg) => (seg.index === index ? { ...seg, speaker, audioPath: null } : seg)),
+    })),
+  applySpeakers: (speakers) =>
+    set((s) => {
+      const map = new Map(speakers.map((u) => [u.index, u.speaker]));
+      return { segments: s.segments.map((seg) => (map.has(seg.index) ? { ...seg, speaker: map.get(seg.index) } : seg)) };
+    }),
   patchSettings: (patch, persist = true) => {
     set((s) => ({ settings: { ...s.settings, ...patch } }));
     if (persist && window.kdmv?.translatorSaveConfig) {

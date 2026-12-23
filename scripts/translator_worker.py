@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
 import re
@@ -292,12 +293,31 @@ def extract_audio_to_wav(
 # Phase 2: Whisper Speech-to-Text
 # ---------------------------------------------------------------------------
 
+def _cuda_libraries_load() -> bool:
+    """ctranslate2 needs the CUDA BLAS DLL; borrow it from a torch install when Windows has none."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+
+    roots = [Path(sys.prefix), Path.home() / "VoxCPM" / ".venv"]
+    for lib in (root / "Lib" / "site-packages" / "torch" / "lib" for root in roots):
+        if (lib / "cublas64_12.dll").is_file():
+            os.environ["PATH"] = str(lib) + os.pathsep + os.environ.get("PATH", "")
+            break
+    try:
+        ctypes.WinDLL("cublas64_12.dll", winmode=0)  # 0: search PATH, as ctranslate2 does
+        return True
+    except OSError:
+        return False
+
+
 def _select_whisper_device() -> tuple[str, str]:
     try:
         import ctranslate2  # type: ignore
 
-        if ctranslate2.get_cuda_device_count() > 0:
-            return "cuda", "float16"
+        if ctranslate2.get_cuda_device_count() > 0 and _cuda_libraries_load():
+            # int8 weights let the large models fit a 6 GB card with room to spare
+            return "cuda", "int8_float16"
     except Exception:
         pass
     return "cpu", "int8"
@@ -355,6 +375,8 @@ def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 400},
         beam_size=beam_size,
+        # a punctuated Mandarin opening makes Whisper write simplified Chinese with punctuation
+        initial_prompt="以下是普通话对白，使用简体中文和标点符号。" if lang_arg == "zh" else None,
         condition_on_previous_text=False,
     )
 
@@ -553,6 +575,7 @@ def translate_batch_with_retry(
     system_prompt: str,
     max_retries: int = 3,
     call_fn: Callable[[str, str, str, str], str] = call_gemini_api,
+    context: Sequence[str] = (),
 ) -> dict[int, str]:
     remaining = list(batch)
     accumulated: dict[int, str] = {}
@@ -568,7 +591,11 @@ def translate_batch_with_retry(
             }
             for s in remaining
         ]
-        user_payload = (
+        earlier = (
+            "Lines spoken just before these, for context only (do not translate or return them):\n"
+            + "\n".join(context) + "\n\n"
+        ) if context else ""
+        user_payload = earlier + (
             "Translate every item in this JSON array into natural spoken Khmer. "
             f"You MUST return all {len(expected_ids)} IDs: {expected_ids}.\n\n"
             + json.dumps(items, ensure_ascii=False, indent=2)
@@ -657,6 +684,7 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
         try:
             mapped = translate_batch_with_retry(
                 batch, api_key, model, system_prompt, max_retries=attempts,
+                context=[str(s.get("originalText") or "").strip() for s in segments[max(0, (batch_num - 1) * batch_size - 8):(batch_num - 1) * batch_size]],
                 call_fn=lambda k, m, s, u: call_gemini_api(k, m, s, u, timeout=timeout_sec),
             )
             return batch_num, batch, mapped, None
@@ -818,6 +846,7 @@ def synthesize_khmer_tts(
     base_speed: float,
     output_audio: Path,
     voxcpm_opts: Optional[dict[str, Any]] = None,
+    pitch: str = "+0Hz",
 ) -> Path:
     clean = text.strip()
     if not clean:
@@ -834,7 +863,7 @@ def synthesize_khmer_tts(
         for attempt in range(3):
             try:
                 async def _run() -> None:
-                    comm = edge_tts.Communicate(text=clean, voice=voice, rate=rate)
+                    comm = edge_tts.Communicate(text=clean, voice=voice, rate=rate, pitch=pitch)
                     await comm.save(str(output_audio))
 
                 asyncio.run(_run())
@@ -943,6 +972,23 @@ def fit_audio_clip_with_ffmpeg(
     return out
 
 
+# Spoken once per VoxCPM2 profile; every line then clones it, so the voice does not drift between lines.
+VOICE_SAMPLE_TEXT = "សួស្តី ខ្ញុំរីករាយដែលបានជួបអ្នកនៅថ្ងៃនេះ។ អាកាសធាតុល្អណាស់ យើងដើរលេងជាមួយគ្នា។"
+
+
+def voice_reference(slot: str, profile: dict[str, Any], opts: dict[str, Any], voice_dir: Path) -> str:
+    chosen = str(profile.get("refWav") or "").strip()
+    if chosen:
+        return chosen
+    style = str(profile.get("stylePrompt") or "")
+    sample = voice_dir / f"{slot}_{hashlib.sha1(style.encode('utf-8')).hexdigest()[:8]}.wav"
+    if not sample.exists():
+        emit_log("INFO", f"Making the '{slot}' voice sample…")
+        synthesize_khmer_tts(VOICE_SAMPLE_TEXT, "voxcpm2", slot, 1.0, sample,
+                             voxcpm_opts={**opts, "refWav": "", "stylePrompt": style})
+    return str(sample)
+
+
 def synthesize_and_fit_segment(
     seg: dict[str, Any],
     provider: str,
@@ -951,6 +997,7 @@ def synthesize_and_fit_segment(
     work_dir: Path,
     ffmpeg_bin: Optional[str] = None,
     voxcpm_opts: Optional[dict[str, Any]] = None,
+    voices: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     text = str(seg.get("khmerText") or "").strip()
     idx = int(seg["index"])
@@ -960,7 +1007,16 @@ def synthesize_and_fit_segment(
     raw_target = work_dir / f"seg_{idx:04d}_{int(time.time() * 1000)}_raw.{'wav' if provider == 'voxcpm2' else 'mp3'}"
     fitted_wav = work_dir / f"seg_{idx:04d}_{int(time.time() * 1000)}_fit.wav"
 
-    raw_audio = synthesize_khmer_tts(text, provider, voice, base_speed, raw_target, voxcpm_opts=voxcpm_opts)
+    pitch = "+0Hz"
+    slot = str(seg.get("speaker") or "")
+    profile = (voices or {}).get(slot)
+    if profile and provider == "edge_tts":
+        voice, pitch = str(profile["voice"]), str(profile.get("pitch") or pitch)
+    elif profile and provider == "voxcpm2":
+        ref = voice_reference(slot, profile, voxcpm_opts or {}, work_dir.parent / "voices")
+        voxcpm_opts = {**(voxcpm_opts or {}), "refWav": ref, "stylePrompt": ""}
+
+    raw_audio = synthesize_khmer_tts(text, provider, voice, base_speed, raw_target, voxcpm_opts=voxcpm_opts, pitch=pitch)
     raw_dur = probe_audio_duration(str(raw_audio), ffmpeg_bin)
     slot_dur = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
     # For local VoxCPM2, combine user base_speed with automatic slot fit speed
@@ -1019,7 +1075,7 @@ def action_tts_preview(payload: dict[str, Any]) -> dict[str, Any]:
 
     emit_log("INFO", f"Generating voice preview for segment #{seg['index']} ({provider})…")
     res = synthesize_and_fit_segment(
-        seg, provider, voice, base_speed, work_dir, ffmpeg_bin, voxcpm_opts=voxcpm_opts
+        seg, provider, voice, base_speed, work_dir, ffmpeg_bin, voxcpm_opts=voxcpm_opts, voices=payload.get("voices")
     )
     emit_log(
         "SUCCESS" if res["status"] == "OK" else "WARN",
@@ -1057,6 +1113,8 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
         "INFO",
         f"Generating TTS for {total} segment(s) ({workers}× worker, provider={provider}, voice={voice}, speed={base_speed:.2f}x)…",
     )
+    if provider == "gtts" and any(s.get("speaker") for s in segments):
+        emit_log("WARN", "gTTS has only one voice. Choose VoxCPM2 or Edge TTS to hear male and female voices.")
     ok_count = 0
     overflow_count = 0
     error_count = 0
@@ -1065,7 +1123,7 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
     def _dub_one(seg: dict[str, Any]) -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[Exception]]:
         try:
             res = synthesize_and_fit_segment(
-                seg, provider, voice, base_speed, work_dir, ffmpeg_bin, voxcpm_opts=voxcpm_opts
+                seg, provider, voice, base_speed, work_dir, ffmpeg_bin, voxcpm_opts=voxcpm_opts, voices=payload.get("voices")
             )
             return seg, res, None
         except Exception as err:
@@ -1536,9 +1594,28 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def action_detect_voices(payload: dict[str, Any]) -> dict[str, Any]:
+    from voice_gender import classify_segments
+
+    segments = list(payload.get("segments") or [])
+    if not segments:
+        raise ValueError("Transcribe or import the lines first.")
+    work_root = Path(payload.get("workDir") or tempfile.gettempdir()) / "kdmv_translator"
+    work_root.mkdir(parents=True, exist_ok=True)
+    emit_progress(60, "Listening for male and female voices…")
+    wav = work_root / f"voices_{int(time.time() * 1000)}.wav"
+    extract_audio_to_wav(str(payload["audioPath"]), str(wav), payload.get("ffmpegBinary"))
+    try:
+        speakers = classify_segments(str(wav), segments)
+    finally:
+        wav.unlink(missing_ok=True)
+    emit_progress(100, f"Voices matched for {len(speakers)} line(s)")
+    return {"speakers": speakers}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="KdmvStudio AI Translator Studio worker")
-    parser.add_argument("--action", required=True, choices=["probe", "transcribe", "translate", "tts_preview", "dub_all", "mix_audio", "export"])
+    parser.add_argument("--action", required=True, choices=["probe", "transcribe", "translate", "tts_preview", "dub_all", "mix_audio", "export", "detect_voices"])
     parser.add_argument("--payload", required=True, help="Path to JSON payload file")
     args = parser.parse_args()
 
@@ -1550,6 +1627,8 @@ def main() -> int:
             data = action_transcribe(payload)
         elif args.action == "translate":
             data = action_translate(payload)
+        elif args.action == "detect_voices":
+            data = action_detect_voices(payload)
         elif args.action == "tts_preview":
             data = action_tts_preview(payload)
         elif args.action == "dub_all":

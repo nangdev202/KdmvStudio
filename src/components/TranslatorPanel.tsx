@@ -40,6 +40,11 @@ import { useAutoPipeline, type PipelineRunOptions } from '../hooks/useAutoPipeli
 import { useAutoPipelineStore } from '../store/useAutoPipelineStore';
 import type { PipelineCue, PipelineStage } from '../types/autoPipeline';
 import type { TtsProviderId } from '../types/audioGen';
+import { keepVoices } from '../utils/keepVoices';
+import { onlinePatch, onlineRequest } from '../utils/onlineVoice';
+import { slotVoices, VOICE_SLOTS, type VoiceSlot } from '../utils/voiceProfiles';
+
+const onlineStop = { current: false, id: '' };
 
 const PIPELINE_PERCENT: Record<PipelineStage, number> = { idle: 2, transcribing: 15, translating: 35, checking: 45, voicing: 45, inserting: 92, complete: 100, failed: 100, cancelled: 100 };
 const CUE_STATUS = { pending: 'Transcribed', translated: 'Translated', voiced: 'Translated', inserted: 'OK', failed: 'error' } as const;
@@ -57,7 +62,7 @@ const asSegments = (cues: PipelineCue[]): TranslatorSegment[] =>
     audioDurationSec: cue.durationSec,
   }));
 
-const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: string; label: string }>> = {
+const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2' | 'voxcpm2_remote', Array<{ id: string; label: string }>> = {
   edge_tts: [
     { id: 'km-KH-PisethNeural', label: 'Piseth (Khmer Male)' },
     { id: 'km-KH-SreymomNeural', label: 'Sreymom (Khmer Female)' },
@@ -65,6 +70,10 @@ const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: st
   gtts: [{ id: 'km-gtts-standard', label: 'Google Khmer (Standard)' }],
   voxcpm2: [
     { id: 'voxcpm2-default', label: 'VoxCPM2 Default / Cloned' },
+    { id: 'voxcpm2-male', label: 'VoxCPM2 Narrator (Male)' },
+    { id: 'voxcpm2-female', label: 'VoxCPM2 Narrator (Female)' },
+  ],
+  voxcpm2_remote: [
     { id: 'voxcpm2-male', label: 'VoxCPM2 Narrator (Male)' },
     { id: 'voxcpm2-female', label: 'VoxCPM2 Narrator (Female)' },
   ],
@@ -86,6 +95,7 @@ function voxcpmPayloadFields(settings: ReturnType<typeof useTranslatorStore.getS
   // Quality options live in Settings → Voice.
   const { cfgValue, normalize, denoise, retryBadcase } = useAiStore.getState().settings.voxcpm;
   return {
+    voices: slotVoices('voxcpm2', settings.voiceRefs),
     voxcpmCfg: cfgValue,
     voxcpmNormalize: normalize,
     voxcpmDenoise: denoise,
@@ -472,6 +482,26 @@ export function TranslatorSidebar() {
     }
   };
 
+  /** Online VoxCPM2 goes through the app's own speech service, a line at a time. Stops if the server keeps refusing. */
+  const dubOnline = async (targets: TranslatorSegment[]): Promise<{ canceled?: boolean }> => {
+    onlineStop.current = false;
+    const lines = targets.filter((s) => s.khmerText.trim());
+    let failed = 0;
+    for (const [i, segment] of lines.entries()) {
+      if (onlineStop.current) return { canceled: true };
+      setProgress(Math.round((100 * i) / lines.length), `Online VoxCPM2: ${i + 1}/${lines.length}`);
+      onlineStop.id = `translator-online-${segment.index}`;
+      const result = await window.kdmv!.ttsSynthesize({ ...onlineRequest(segment, settings), requestId: onlineStop.id });
+      if (onlineStop.current) return { canceled: true };
+      useTranslatorStore.getState().updateSegmentDub(segment.index, onlinePatch(segment, result));
+      failed = result.ok ? 0 : failed + 1;
+      if (!result.ok) appendLog('ERROR', `Line #${segment.index}: ${result.error}`);
+      if (failed >= 3) throw new Error('Online VoxCPM2 failed three lines in a row. Check the server in Settings → Voice.');
+    }
+    setProgress(100, `Online VoxCPM2: ${lines.length} line(s) done`);
+    return {};
+  };
+
   /** Lines VoxCPM2 cannot speak go to Edge TTS only when online fallback is allowed. */
   const dubSegments = async (targets: TranslatorSegment[]): Promise<{ canceled?: boolean }> => {
     const payload = (segments: TranslatorSegment[]) => ({
@@ -480,8 +510,10 @@ export function TranslatorSidebar() {
       voice: settings.khmerVoice,
       baseSpeed: settings.speechSpeed,
       ...voxcpmPayloadFields(settings),
+      voices: slotVoices(settings.ttsProvider, settings.voiceRefs),
     });
     const run = (request: Record<string, unknown>) => window.kdmv!.translatorRun<{ canceled?: boolean }>('dub_all', request);
+    if (settings.ttsProvider === 'voxcpm2_remote') return dubOnline(targets);
     if (settings.ttsProvider !== 'voxcpm2') return run(payload(targets));
 
     await useAiStore.getState().refresh();
@@ -489,9 +521,10 @@ export function TranslatorSidebar() {
       preferred: 'voxcpm2_local',
       allowCloudFallback: useAiStore.getState().settings.allowCloudFallback,
     });
+    const local = chain.filter((p) => p !== 'voxcpm2_remote');
     let canceled = false;
     const items = targets.map((segment) => ({ id: String(segment.index), segment }));
-    const { errors } = await routeItems(chain, items, async (provider, left) => {
+    const { errors } = await routeItems(local, items, async (provider, left) => {
       const segments = left.map((item) => item.segment);
       // after a cancel nothing more is sent
       if (canceled) return { done: new Map(left.map((item) => [item.id, true])) };
@@ -499,7 +532,7 @@ export function TranslatorSidebar() {
       if (provider === 'edge_tts') {
         appendLog('WARN', `VoxCPM2 failed for ${segments.length} line(s). Using Edge TTS (online fallback is on).`);
         const voice = settings.khmerVoice === 'voxcpm2-female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
-        request = { segments, provider: 'edge_tts', voice, baseSpeed: settings.speechSpeed };
+        request = { segments, provider: 'edge_tts', voice, voices: slotVoices('edge_tts'), baseSpeed: settings.speechSpeed };
       }
       canceled = Boolean((await run(request))?.canceled);
       const now = new Map(useTranslatorStore.getState().segments.map((s) => [String(s.index), s.status.toLowerCase()]));
@@ -537,6 +570,29 @@ export function TranslatorSidebar() {
       return music.path;
     } finally {
       stop();
+    }
+  };
+
+  /** Gives each line the male or female profile, by the pitch of the voice speaking it in the video. */
+  const handleDetectVoices = async () => {
+    if (!video || !segments.length || !window.kdmv?.translatorRun) return;
+    setBusyAction('detect_voices');
+    setProgress(3, 'Listening for male and female voices…');
+    try {
+      // voices without music are judged far better; without the voice remover the video itself is used
+      const stems = await window.kdmv.audioCleanRun({ mode: 'stems', source: video.filePath });
+      const audioPath = (stems.ok && stems.files?.find((f) => f.role === 'vocals')?.path) || video.filePath;
+      const res = await window.kdmv.translatorRun<{ canceled?: boolean; speakers?: Array<{ index: number; speaker: VoiceSlot }> }>(
+        'detect_voices', { segments: useTranslatorStore.getState().segments, audioPath });
+      if (res.speakers) {
+        useTranslatorStore.getState().applySpeakers(res.speakers);
+        const women = res.speakers.filter((s) => s.speaker === 'female').length;
+        appendLog('SUCCESS', `Voices matched: ${res.speakers.length - women} male, ${women} female line(s). Check them, then generate the voice again.`);
+      }
+    } catch (err) {
+      appendLog('ERROR', `Voice matching failed: ${(err as Error).message}`);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -739,10 +795,12 @@ export function TranslatorSidebar() {
       appendLog('WARN', 'Import a video first. Auto Caption & Dubbing needs the desktop media services.');
       return;
     }
+    if (!onlyFailed && !window.confirm(tr('Run Auto Caption & Dub? It transcribes, translates and voices the video again and can take hours. Voices you already have stay until new ones are made.'))) return;
     await useAiStore.getState().refresh();
     const appProvider = useAiStore.getState().settings.voiceover;
     const local = settings.ttsProvider === 'voxcpm2';
-    const provider = local ? (appProvider === 'edge_tts' ? 'voxcpm2_local' : appProvider) : 'edge_tts';
+    const provider = settings.ttsProvider === 'voxcpm2_remote' ? 'voxcpm2_remote'
+      : local ? (appProvider === 'edge_tts' ? 'voxcpm2_local' : appProvider) : 'edge_tts';
     const onTimeline = useTimelineStore.getState().clips.find((c) => c.type === 'video' && c.src === video.filePath);
     const duration = video.durationSec || 10;
     const options: PipelineRunOptions = {
@@ -762,9 +820,10 @@ export function TranslatorSidebar() {
       cueId: (index) => `vts-sub-${index}`,
       onDetectedLanguage: setDetectedLanguage,
     };
+    const before = useTranslatorStore.getState().segments;
     const follow = useAutoPipelineStore.subscribe((state) => {
       const cues = state.cache[state.key] ?? [];
-      if (cues.length) setSegments(asSegments(cues));
+      if (cues.length) setSegments(keepVoices(asSegments(cues), before));
       const voiced = cues.filter((c) => c.wavPath).length;
       const percent = PIPELINE_PERCENT[state.stage] + (state.stage === 'voicing' ? Math.round((45 * voiced) / Math.max(1, cues.length)) : 0);
       setProgress(percent, state.paused ? 'Paused after the current step.' : state.message);
@@ -782,6 +841,8 @@ export function TranslatorSidebar() {
 
   const handleCancel = async () => {
     if (pipeline.running) return pipeline.cancel();
+    onlineStop.current = true;
+    if (onlineStop.id) void window.kdmv?.ttsCancel(onlineStop.id);
     if (!window.kdmv?.translatorCancel) return;
     cancelTranslate.current = true;
     // voice removal is a separate job from the translator's
@@ -902,13 +963,15 @@ export function TranslatorSidebar() {
                 <span>{tr("Model")}</span>
                 <select
                   value={settings.asrModel}
-                  onChange={(e) => patchSettings({ asrModel: e.target.value as 'tiny' | 'base' | 'small' | 'medium' })}
+                  onChange={(e) => patchSettings({ asrModel: e.target.value as import('../types/translator').TranslatorSettings['asrModel'] })}
                   disabled={isBusy}
                 >
                   <option value="tiny">{tr("tiny — Ultra Fast (~6×)")}</option>
                   <option value="base">{tr("base — Fast (~3×)")}</option>
                   <option value="small">{tr("small — Balanced")}</option>
-                  <option value="medium">{tr("medium — Highest Accuracy")}</option>
+                  <option value="medium">{tr("medium — Higher Accuracy")}</option>
+                  <option value="large-v3-turbo">{tr("large-v3-turbo — Accurate and fast (1.6 GB)")}</option>
+                  <option value="large-v3">{tr("large-v3 — Highest Accuracy (3 GB)")}</option>
                 </select>
               </label>
               <label className="vts-field">
@@ -1000,13 +1063,14 @@ export function TranslatorSidebar() {
                 <select
                   value={settings.ttsProvider}
                   onChange={(e) => {
-                    const nextP = e.target.value as 'edge_tts' | 'gtts' | 'voxcpm2';
+                    const nextP = e.target.value as 'edge_tts' | 'gtts' | 'voxcpm2' | 'voxcpm2_remote';
                     patchSettings({ ttsProvider: nextP, khmerVoice: VOICES_BY_PROVIDER[nextP][0].id });
                   }}
                   disabled={isBusy}
                 >
                   <option value="edge_tts">{tr("Edge TTS (Cloud Neural)")}</option>
                   <option value="voxcpm2">{tr("VoxCPM2 (Local AI + Clone)")}</option>
+                  <option value="voxcpm2_remote">{tr("VoxCPM2 Online (server set in Settings)")}</option>
                   <option value="gtts">{tr("gTTS (Google)")}</option>
                 </select>
               </label>
@@ -1132,6 +1196,30 @@ export function TranslatorSidebar() {
                   disabled={isBusy}
                 />
               </label>
+              <button
+                className="vts-btn-secondary"
+                onClick={() => void handleDetectVoices()}
+                disabled={!video || !segments.length || isBusy}
+              >
+                {busyAction === 'detect_voices' ? <Loader2 size={14} className="spin" /> : <Mic size={14} />}
+                {tr("Match male / female voices to the original")}
+              </button>
+              {settings.ttsProvider.startsWith('voxcpm2') && VOICE_SLOTS.map((slot) => (
+                <label className="vts-field" key={slot.id}>
+                  <span>{tr(slot.label)}</span>
+                  <div className="vts-secret-row">
+                    <input type="text" readOnly placeholder={tr("Built-in voice")} value={settings.voiceRefs?.[slot.id] ?? ''} />
+                    <button type="button" className="vts-ghost-sm" disabled={isBusy} onClick={async () => {
+                      const picked = await window.kdmv?.translatorPickAudio();
+                      if (picked) patchSettings({ voiceRefs: { ...settings.voiceRefs, [slot.id]: picked } });
+                    }}>{tr("Browse")}</button>
+                    {settings.voiceRefs?.[slot.id] && (
+                      <button type="button" className="vts-ghost-sm" disabled={isBusy} title={tr("Clear reference audio")}
+                        onClick={() => patchSettings({ voiceRefs: { ...settings.voiceRefs, [slot.id]: '' } })}>×</button>
+                    )}
+                  </div>
+                </label>
+              ))}
               <button
                 className="vts-btn-primary"
                 onClick={() => void handleDubSegments(segments, 'Generating Khmer voice…')}
@@ -1299,6 +1387,13 @@ export function TranslatorSegmentsInspector() {
     if (!window.kdmv?.translatorRun) return;
     setPreviewingIndex(seg.index);
     try {
+      if (settings.ttsProvider === 'voxcpm2_remote') {
+        const result = await window.kdmv.ttsSynthesize(onlineRequest(seg, settings));
+        if (!result.ok || !result.filePath) throw new Error(result.error);
+        updateSegmentDub(seg.index, onlinePatch(seg, result));
+        playClip(result.filePath);
+        return;
+      }
       const res = await window.kdmv.translatorRun<{
         index: number;
         status: string;
@@ -1311,6 +1406,7 @@ export function TranslatorSegmentsInspector() {
         voice: settings.khmerVoice,
         baseSpeed: settings.speechSpeed,
         ...voxcpmPayloadFields(settings),
+        voices: slotVoices(settings.ttsProvider, settings.voiceRefs),
       });
       if (res?.audioPath) {
         updateSegmentDub(seg.index, {
@@ -1429,6 +1525,17 @@ export function TranslatorSegmentsInspector() {
                     />
                   </div>
                   <span className={`vts-status-tag ${bucket}`}>{tr(seg.status)}</span>
+                  <select
+                    className="ed-tr-voice"
+                    aria-label={tr("Voice profile")}
+                    value={seg.speaker ?? ''}
+                    disabled={isBusy}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => useTranslatorStore.getState().setSpeaker(seg.index, (e.target.value || undefined) as VoiceSlot | undefined)}
+                  >
+                    <option value="">{tr("Default voice")}</option>
+                    {VOICE_SLOTS.map((slot) => <option key={slot.id} value={slot.id}>{tr(slot.label)}</option>)}
+                  </select>
                   {seg.appliedSpeed && seg.appliedSpeed > 1.01 && (
                     <span className="vts-speed-note">{seg.appliedSpeed.toFixed(2)}×</span>
                   )}

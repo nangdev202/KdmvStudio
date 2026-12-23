@@ -31,14 +31,16 @@ export interface TranslatorSegment {
   audioPath?: string | null;
   audioDurationSec?: number;
   appliedSpeed?: number;
+  /** Voice profile that speaks this line; unset lines use the chosen voice. */
+  speaker?: import('../utils/voiceProfiles').VoiceSlot;
 }
 
 export interface TranslatorSettings {
   sourceLanguage: string;
-  asrModel: 'tiny' | 'base' | 'small' | 'medium';
+  asrModel: 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo' | 'large-v3';
   geminiModel: string;
   batchSize: number;
-  ttsProvider: 'edge_tts' | 'gtts' | 'voxcpm2';
+  ttsProvider: 'edge_tts' | 'gtts' | 'voxcpm2' | 'voxcpm2_remote';
   khmerVoice: string;
   speechSpeed: number;
   bgAudioVolume: number;
@@ -46,6 +48,8 @@ export interface TranslatorSettings {
   keepBackground?: boolean;
   /** Level of that music and effects track, 0 to 1 (100%). */
   musicVolume?: number;
+  /** A recording to clone for a voice profile, instead of the built-in one. */
+  voiceRefs?: Partial<Record<import('../utils/voiceProfiles').VoiceSlot, string>>;
   muteOriginalAudio: boolean;
   burnSubtitles: boolean;
   voxcpmModelPath: string;

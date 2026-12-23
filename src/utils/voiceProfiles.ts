@@ -1,0 +1,22 @@
+/** Voice profiles a line can be spoken with, so men and women keep their own voices in the dub. */
+
+export type VoiceSlot = 'male' | 'female' | 'male2' | 'female2';
+
+export const VOICE_SLOTS: Array<{ id: VoiceSlot; label: string; edge: string; pitch: string; style: string }> = [
+  { id: 'male', label: 'Male', edge: 'km-KH-PisethNeural', pitch: '+0Hz', style: 'A young adult man, clear natural voice' },
+  { id: 'female', label: 'Female', edge: 'km-KH-SreymomNeural', pitch: '+0Hz', style: 'A young adult woman, clear warm voice' },
+  { id: 'male2', label: 'Male 2 (older)', edge: 'km-KH-PisethNeural', pitch: '-14Hz', style: 'An elderly man, deep slow weathered voice' },
+  { id: 'female2', label: 'Female 2 (older)', edge: 'km-KH-SreymomNeural', pitch: '-14Hz', style: 'A middle-aged woman, low mature voice' },
+];
+
+export interface SlotVoice { voice: string; pitch: string; stylePrompt: string; refWav: string }
+
+/** What the worker needs to speak each profile with this provider. */
+export function slotVoices(provider: string, refs: Partial<Record<VoiceSlot, string>> = {}): Record<VoiceSlot, SlotVoice> {
+  return Object.fromEntries(VOICE_SLOTS.map((s) => [s.id, {
+    voice: provider === 'edge_tts' ? s.edge : `voxcpm2-${s.id}`,
+    pitch: s.pitch,
+    stylePrompt: s.style,
+    refWav: refs[s.id] ?? '',
+  }])) as Record<VoiceSlot, SlotVoice>;
+}

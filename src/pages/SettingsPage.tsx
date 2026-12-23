@@ -43,7 +43,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string; desc: string; icon: 
   { id: 'system', label: 'System & Hardware', desc: 'GPU encoder, FFmpeg & cache', icon: HardDrive },
 ];
 
-const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: string; label: string }>> = {
+const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2' | 'voxcpm2_remote', Array<{ id: string; label: string }>> = {
   edge_tts: [
     { id: 'km-KH-PisethNeural', label: 'Piseth (Khmer Male)' },
     { id: 'km-KH-SreymomNeural', label: 'Sreymom (Khmer Female)' },
@@ -51,6 +51,10 @@ const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: st
   gtts: [{ id: 'km-gtts-standard', label: 'Google Khmer (Standard)' }],
   voxcpm2: [
     { id: 'voxcpm2-default', label: 'VoxCPM2 Default / Cloned' },
+    { id: 'voxcpm2-male', label: 'VoxCPM2 Narrator (Male)' },
+    { id: 'voxcpm2-female', label: 'VoxCPM2 Narrator (Female)' },
+  ],
+  voxcpm2_remote: [
     { id: 'voxcpm2-male', label: 'VoxCPM2 Narrator (Male)' },
     { id: 'voxcpm2-female', label: 'VoxCPM2 Narrator (Female)' },
   ],
@@ -189,7 +193,7 @@ export function SettingsPage() {
     settings.resetDefaults();
     patchTranslator({
       sourceLanguage: 'auto',
-      asrModel: 'small',
+      asrModel: 'large-v3',
       geminiModel: DEFAULT_GEMINI_MODEL,
       batchSize: 25,
       ttsProvider: 'voxcpm2',
@@ -360,13 +364,15 @@ export function SettingsPage() {
 
               <div className="stg-block">
                 <span className="stg-field-label">Whisper ASR Model</span>
-                <SegmentedPills<'tiny' | 'base' | 'small' | 'medium'>
+                <SegmentedPills<typeof translatorSettings.asrModel>
                   value={translatorSettings.asrModel}
                   options={[
                     { value: 'tiny', label: 'Tiny', sub: '~6× Fast' },
                     { value: 'base', label: 'Base', sub: '~3× Fast' },
                     { value: 'small', label: 'Small', sub: 'Balanced' },
-                    { value: 'medium', label: 'Medium', sub: 'Best' },
+                    { value: 'medium', label: 'Medium', sub: 'Better' },
+                    { value: 'large-v3-turbo', label: 'Turbo', sub: '1.6 GB' },
+                    { value: 'large-v3', label: 'Large v3', sub: 'Best · 3 GB' },
                   ]}
                   onChange={(m) => {
                     patchTranslator({ asrModel: m });
@@ -592,11 +598,12 @@ export function SettingsPage() {
 
               <div className="stg-block">
                 <span className="stg-field-label">TTS Engine Provider</span>
-                <SegmentedPills<'edge_tts' | 'voxcpm2' | 'gtts'>
+                <SegmentedPills<typeof translatorSettings.ttsProvider>
                   value={translatorSettings.ttsProvider}
                   options={[
                     { value: 'edge_tts', label: 'Edge TTS', sub: 'Cloud Neural' },
                     { value: 'voxcpm2', label: 'VoxCPM2', sub: 'Local AI + Clone' },
+                    { value: 'voxcpm2_remote', label: 'VoxCPM2 Online', sub: 'Your server' },
                     { value: 'gtts', label: 'gTTS', sub: 'Google' },
                   ]}
                   onChange={(nextP) => {

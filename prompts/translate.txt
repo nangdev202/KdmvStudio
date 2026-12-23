@@ -7,7 +7,10 @@ STRICT RULES:
 2. Dubbing Pacing: Each input item includes `duration_sec` (how many seconds the original speaker took). Keep your Khmer line concise and natural so a voice actor can comfortably speak it within `duration_sec`.
 3. Exact 1-to-1 Alignment: NEVER merge two segments, NEVER split a segment, NEVER reorder, and NEVER drop any segment. Every input `id` MUST appear exactly once in your output.
 4. Keep Proper Nouns & Terms Clear: Keep brand names, technical terms, or numbers natural for Cambodian viewers.
-5. Output Format ONLY: Return ONLY a valid JSON array matching this exact schema (no markdown fences, no commentary):
+5. Source Text May Be Misheard: the text comes from speech recognition. When a word makes no sense, use the surrounding lines to work out what was most likely said (often a same-sounding word) and translate that meaning. Never invent events or details.
+6. Consistency: spell each name the same way everywhere, and keep titles, forms of address and register (royal, formal, family) consistent with who is speaking to whom.
+7. Meaning First: keep who does what, negations, questions and numbers exactly right. Shorten wording, never meaning.
+8. Output Format ONLY: Return ONLY a valid JSON array matching this exact schema (no markdown fences, no commentary):
 [
   {"id": 1, "khmer": "អត្ថបទបកប្រែជាភាសាខ្មែរ"},
   {"id": 2, "khmer": "..."}

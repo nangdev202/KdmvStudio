@@ -35,6 +35,7 @@ import {
   Volume2,
   VolumeX,
   ZoomIn,
+  ZoomOut,
   Copy,
   Eye,
   EyeOff,
@@ -63,6 +64,7 @@ import { presetById } from '../utils/effects';
 import { TransitionPanel } from './TransitionPanel';
 import { CaptionsModal } from './CaptionsModal';
 import { AudioGenerateModal } from './AudioGenerateModal';
+import { sliderToZoom, zoomForSpan, zoomToSlider } from '../utils/timelineZoom';
 import { TranslatorSegmentsInspector, TranslatorSidebar } from './TranslatorPanel';
 import { Button } from './ui/Button';
 import { useEditorStore } from '../store/editorStore';
@@ -123,6 +125,8 @@ export function Editor() {
   const [titleDraft, setTitleDraft] = useState(title);
   const [sidebar, setSidebar] = useState(312);
   const [inspector, setInspector] = useState(304);
+  // the Translate page's line list has its own, wider size, kept between sessions
+  const [segmentsWidth, setSegmentsWidth] = useState(() => Number(localStorage.getItem('kdmv-segments-width')) || 460);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [masterMuted, setMasterMuted] = useState(false);
   const [detectingBeats, setDetectingBeats] = useState(false);
@@ -207,7 +211,7 @@ export function Editor() {
         timeline.setCurrentTime(e.key === 'Home' ? 0 : Math.max(0, ...timeline.clips.map((c) => c.startTime + c.duration)));
       } else if (!mod && ['+', '=', '-'].includes(e.key)) {
         e.preventDefault();
-        timeline.setZoom(Math.max(8, Math.min(80, timeline.zoom * (e.key === '-' ? 1 / 1.25 : 1.25))));
+        timeline.setZoom(timeline.zoom * (e.key === '-' ? 1 / 1.25 : 1.25));
       } else if (e.key === '?') {
         e.preventDefault();
         setShowShortcuts(true);
@@ -280,7 +284,7 @@ export function Editor() {
       const { zoom, setZoom } = useTimelineStore.getState();
       const x = e.clientX - el.getBoundingClientRect().left;
       const at = (el.scrollLeft + x) / zoom;
-      setZoom(Math.max(8, Math.min(80, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15))));
+      setZoom(zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
       requestAnimationFrame(() => { el.scrollLeft = at * useTimelineStore.getState().zoom - x; });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -315,6 +319,15 @@ export function Editor() {
     if (!clip || clip.compound || lockedTrack(clip.trackId)) return;
     const linked = timeline.linkClips && clip.groupId ? timeline.clips.filter((c) => c.groupId === clip.groupId && !lockedTrack(c.trackId)) : [clip];
     timeline.editClips((list) => nudge(list, new Set(linked.map((c) => c.id)), delta));
+  };
+
+  const rightWidth = state.activeTab === 'Translate' ? segmentsWidth : inspector;
+  const resizeRight = (width: number) => {
+    if (state.activeTab !== 'Translate') return setInspector(Math.max(260, Math.min(420, width)));
+    // the preview keeps at least 400px
+    const next = Math.max(320, Math.min(760, window.innerWidth - sidebar - 420, width));
+    localStorage.setItem('kdmv-segments-width', String(next));
+    setSegmentsWidth(next);
   };
 
   const startResizeTimeline = () => {
@@ -370,8 +383,24 @@ export function Editor() {
   const zoomToFit = () => {
     const width = tracksScroll.current?.clientWidth ?? 900;
     const contentEnd = Math.max(10, ...timeline.clips.map((c) => c.startTime + c.duration));
-    timeline.setZoom(Math.max(8, Math.min(80, Math.floor((width - 40) / contentEnd))));
+    timeline.setZoom(zoomForSpan(width, contentEnd));
+    if (tracksScroll.current) tracksScroll.current.scrollLeft = 0;
   };
+
+  /** Zooms keeping the playhead where it is on screen, or the middle of the view when it is off screen. */
+  const zoomAround = (next: number) => {
+    const el = tracksScroll.current;
+    const zoom = useTimelineStore.getState().zoom;
+    if (!el) return timeline.setZoom(next);
+    let x = timeline.playheadTime * zoom - el.scrollLeft;
+    if (x < 0 || x > el.clientWidth) x = el.clientWidth / 2;
+    const at = (el.scrollLeft + x) / zoom;
+    timeline.setZoom(next);
+    requestAnimationFrame(() => { el.scrollLeft = at * useTimelineStore.getState().zoom - x; });
+  };
+
+  /** Shows this many seconds around the playhead. */
+  const showSpan = (seconds: number) => zoomAround(zoomForSpan(tracksScroll.current?.clientWidth ?? 900, seconds));
 
   const handleDrop = (e: React.DragEvent, trackId: string) => {
     e.preventDefault();
@@ -567,7 +596,7 @@ export function Editor() {
         </div>
       </header>
 
-      <section className="workspace" style={{ '--inspector-width': `${inspector}px` } as React.CSSProperties}>
+      <section className="workspace" style={{ '--inspector-width': `${rightWidth}px` } as React.CSSProperties}>
         <aside className="sidebar ed-rail-shell" style={{ width: sidebar }}>
           {/* Vertical CapCut-style Tool Rail */}
           <nav className="ed-rail" aria-label="Editor tools">
@@ -779,7 +808,7 @@ export function Editor() {
         <div
           className="resize-handle"
           onMouseDown={() => {
-            const move = (ev: MouseEvent) => setInspector(Math.max(260, Math.min(420, window.innerWidth - ev.clientX)));
+            const move = (ev: MouseEvent) => resizeRight(window.innerWidth - ev.clientX);
             const up = () => {
               window.removeEventListener('mousemove', move);
               window.removeEventListener('mouseup', up);
@@ -900,10 +929,21 @@ export function Editor() {
             <button className="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShowShortcuts(true)}>
               <Keyboard size={16} />
             </button>
-            <button className="icon-btn" title="Timeline zoom" onClick={zoomToFit}>
+            <select className="zoom-span" title={tr('Timeline zoom')} aria-label={tr('Timeline zoom')} value="" onChange={(e) => showSpan(Number(e.target.value))}>
+              <option value="" disabled>{tr('View')}</option>
+              <option value="10">10s</option>
+              <option value="30">30s</option>
+              <option value="60">1m</option>
+              <option value="300">5m</option>
+              <option value="900">15m</option>
+            </select>
+            <button className="icon-btn" title="Zoom out (-)" aria-label="Zoom out" onClick={() => zoomAround(timeline.zoom / 1.5)}>
+              <ZoomOut size={16} />
+            </button>
+            <input type="range" min="0" max="1000" aria-label={tr('Timeline zoom')} value={zoomToSlider(timeline.zoom)} onChange={(e) => zoomAround(sliderToZoom(Number(e.target.value)))} />
+            <button className="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => zoomAround(timeline.zoom * 1.5)}>
               <ZoomIn size={16} />
             </button>
-            <input type="range" min="8" max="80" value={timeline.zoom} onChange={(e) => timeline.setZoom(Number(e.target.value))} />
           </div>
         </div>
 

@@ -25,7 +25,7 @@ export function AutoPipelineButton() {
         {tr("Fix safe caption issues before voicing")}
       </label>
       <div className="studio-primary-bar">
-        <Button variant="primary" className="studio-cta" disabled={running} onClick={() => start({ qcAutoFix })}>
+        <Button variant="primary" className="studio-cta" disabled={running} onClick={() => window.confirm(tr('Run Auto Caption & Dub? It transcribes, translates and voices the video again and can take hours. Voices you already have stay until new ones are made.')) && start({ qcAutoFix })}>
           {running ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
           {running ? tr("Working…") : tr("Auto Caption & Dub")}
         </Button>

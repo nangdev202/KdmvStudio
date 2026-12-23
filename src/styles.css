@@ -2818,3 +2818,18 @@ html[lang=km] .ed-tr-inspector .vts-chip{padding:0 7px;font-size:10.5px}
 .ed-tr-subedit{display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0}
 .ed-tr-subedit>button{flex:none;margin:6px 8px 0}
 .ed-tr-subedit>.inspector{flex:1;min-height:0}
+
+.ed-tr-voice { background: transparent; color: inherit; border: 1px solid rgba(255,255,255,.14); border-radius: 6px; font: inherit; font-size: 11px; padding: 1px 4px; }
+.ed-tr-voice option { color: #000; }
+.ed-tr-seg-top { flex-wrap: wrap; row-gap: 4px; }
+.ed-tr-voice { max-width: 118px; }
+.vts-card > .vts-btn-secondary { white-space: normal; height: auto; min-width: 0; }
+
+/* Wider, easier-to-read subtitle panel */
+.resize-handle { width: 6px; }
+.resize-handle:hover { background: var(--accent); }
+.ed-tr-inspector .vts-khmer-input { font-size: 15px; line-height: 1.8; min-height: 56px; }
+.ed-tr-inspector .vts-orig-input { font-size: 14px; }
+.timeline-toolbar .zoom-span { height: 28px; flex-shrink: 0; background: transparent; color: var(--text-muted); border: 1px solid var(--border-subtle); border-radius: 6px; font: inherit; font-size: 11px; }
+.timeline-toolbar .zoom-span option { color: #000; }
+.timeline-tools input[type='range'] { width: 150px; }
