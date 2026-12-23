@@ -2,13 +2,17 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { ffmpegBinary } = require('./tools.cjs');
+const { getDeviceProfile } = require('./deviceProfile.cjs');
 
 const SIZES = { '720p': 720, '1080p': 1080, '4K': 2160 };
 const RATIOS = { '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:3': 4 / 3 };
 const LOOKS = {
   Cinematic: 'eq=contrast=1.12:saturation=1.1',
+  'Khmer Cinema': 'colorbalance=rs=0.08:gs=0.03:bs=-0.06,eq=contrast=1.18:saturation=1.22:brightness=0.02',
   'Warm Film': 'colorbalance=rs=0.12:gs=0.03:bs=-0.12,eq=saturation=1.2',
   'Teal & Orange': 'hue=h=18:s=1.35',
+  'Cyber Neon': 'hue=h=-25:s=1.6,eq=contrast=1.22',
   'B&W': 'hue=s=0',
   Vintage: 'colorbalance=rs=0.18:gs=0.06:bs=-0.18,eq=contrast=0.92:saturation=0.8',
   Noir: 'hue=s=0,eq=contrast=1.35',
@@ -26,10 +30,6 @@ function frameSize(resolution = '1080p', aspectRatio = '16:9') {
 }
 
 const speedOf = c => Math.max(0.1, Math.min(10, c.speed ?? c.speedConfig?.speed ?? 1));
-function buildAudioDuckingChain({ amount = 60, attackMs = 20, releaseMs = 300 } = {}) {
-  const threshold = Math.max(0.01, Math.min(1, 1 - amount / 100));
-  return `[music]sidechaincompress=threshold=${num(threshold)}:ratio=10:attack=${Math.max(1, attackMs) / 1000}:release=${Math.max(1, releaseMs) / 1000}:makeup=1[ducked_music]`;
-}
 
 function atempo(speed) {
   const steps = [];
@@ -134,8 +134,7 @@ function usedClips(project) {
   const layer = c => (c.type === 'overlay' ? 1 : 0);
   return project.clips
     .filter(c => c.duration > 0)
-    // an effect track is switched off by either button; a lock only stops editing
-    .filter(c => (c.type === 'audio' ? !trackOf(project, c).muted : !trackOf(project, c).hidden && !(c.type === 'effect' && trackOf(project, c).muted)))
+    .filter(c => (c.type === 'audio' ? !trackOf(project, c).muted : !trackOf(project, c).hidden))
     .sort((a, b) => layer(a) - layer(b) || a.startTime - b.startTime);
 }
 
@@ -144,7 +143,7 @@ const touching = (a, b) => Math.abs(a.startTime + a.duration - b.startTime) < 0.
 /** The transition leading into `clip`, if the export can draw it. */
 function transitionInto(clips, clip) {
   for (const t of clip.transitions ?? []) {
-    if (t.clipBId !== clip.id || !['Fade', 'Dissolve', 'Slide'].includes(t.type)) continue;
+    if (t.clipBId !== clip.id || !['Fade', 'Dissolve', 'Slide', 'Zoom', 'Wipe Left', 'Wipe Right', 'Flash'].includes(t.type)) continue;
     const from = clips.find(c => c.id === t.clipAId);
     if (from && touching(from, clip)) return { type: t.type, from: from.id, seconds: num(Math.min(t.durationSec, from.duration, clip.duration)) };
   }
@@ -158,7 +157,6 @@ function unsupported(project) {
   if (clips.some(c => c.speedMode === 'curve' || c.speedConfig?.mode === 'curve')) found.push('speed curves');
   if (clips.some(c => c.type === 'text' && c.transform?.keyframes?.length)) found.push('keyframes on text');
   if (clips.some(c => c.mask && c.mask.shape !== 'none')) found.push('masks');
-  if (clips.some(c => c.transitions?.some(t => t.type === 'Zoom'))) found.push('zoom transitions');
   return found;
 }
 
@@ -200,10 +198,23 @@ function visualChain(c, size, { fps, into, out, effects }) {
   // hold the last frame while the next clip dissolves or slides over it
   if (out && out.type !== 'Fade') chain.push(`fps=${fps}`, `tpad=stop_mode=clone:stop_duration=${out.seconds}`);
   chain.push(`setpts=PTS+${num(c.startTime)}/TB`);
-  if (into?.type === 'Dissolve') chain.push(`fade=t=in:st=${num(c.startTime)}:d=${into.seconds}:alpha=1`);
+  if (into?.type === 'Dissolve' || into?.type === 'Zoom' || into?.type === 'Flash') chain.push(`fade=t=in:st=${num(c.startTime)}:d=${into.seconds}:alpha=1`);
   if (into?.type === 'Fade') chain.push(`fade=t=in:st=${num(c.startTime)}:d=${num(into.seconds / 2)}:alpha=1`);
+  if (into?.type === 'Flash') chain.push(`eq=brightness='if(between(t,${num(c.startTime)},${num(c.startTime + into.seconds)}),0.5*(1-(t-${num(c.startTime)})/${into.seconds}),0)':eval=frame`);
   if (out?.type === 'Fade') chain.push(`fade=t=out:st=${num(c.startTime + c.duration - out.seconds / 2)}:d=${num(out.seconds / 2)}:alpha=1`);
   return chain.join(',');
+}
+
+function voiceEffectFilters(effect) {
+  switch (effect) {
+    case 'deep': return ['aresample=48000', `asetrate=${Math.round(48000 * 2 ** (-4 / 12))}`, 'aresample=48000', atempo(1 / 2 ** (-4 / 12))];
+    case 'chipmunk': return ['aresample=48000', `asetrate=${Math.round(48000 * 2 ** (6 / 12))}`, 'aresample=48000', atempo(1 / 2 ** (6 / 12))];
+    case 'robot': return ['aecho=0.8:0.88:12:0.5'];
+    case 'echo': return ['aecho=0.8:0.85:180|360:0.4|0.25'];
+    case 'megaphone': return ['highpass=f=450', 'lowpass=f=3200', 'acompressor=threshold=0.05:ratio=6'];
+    case 'studio': return ['highpass=f=80', 'equalizer=f=200:t=q:w=1:g=3', 'equalizer=f=4500:t=q:w=1.2:g=2.5', 'acompressor=threshold=0.1:ratio=3'];
+    default: return [];
+  }
 }
 
 function audioChain(c) {
@@ -212,16 +223,42 @@ function audioChain(c) {
   if (c.reversed) chain.push('areverse', 'asetpts=PTS-STARTPTS');
   if (speed !== 1) chain.push(atempo(speed));
   if (c.denoise) chain.push('afftdn=nf=-25');
+  if (c.voiceEffect && c.voiceEffect !== 'none') chain.push(...voiceEffectFilters(c.voiceEffect));
   if (c.pitch) {
-    // resampling shifts pitch and speed together; atempo then puts the speed back
     const ratio = 2 ** (c.pitch / 12);
     chain.push('aresample=48000', `asetrate=${Math.round(48000 * ratio)}`, 'aresample=48000', atempo(1 / ratio));
   }
+  if (c.normalizeAudio) chain.push('loudnorm=I=-16:TP=-1.5:LRA=11');
   chain.push(`volume=${num(Math.max(0, c.volume ?? 1))}`);
   if (c.fadeIn > 0) chain.push(`afade=t=in:st=0:d=${num(c.fadeIn)}`);
   if (c.fadeOut > 0) chain.push(`afade=t=out:st=${num(Math.max(0, c.duration - c.fadeOut))}:d=${num(c.fadeOut)}`);
   chain.push('aformat=sample_rates=48000:channel_layouts=stereo', `adelay=${Math.round(c.startTime * 1000)}:all=1`);
   return chain.join(',');
+}
+
+/** 'music' is lowered while a 'voice' plays. A video's own sound counts as speech unless it was given another role. */
+function duckingRole(c) {
+  if (c.audioRole === 'music') return 'music';
+  if (c.audioRole === 'dialogue' || c.audioRole === 'voice' || (!c.audioRole && c.type !== 'audio')) return 'voice';
+  return 'other';
+}
+
+/** Mixes the clip sounds into [aout]; with auto ducking on, the speech drives a compressor on the music. */
+function mixSounds(sounds, ducking, duration) {
+  const mix = (list, out) => `${list.map(s => s.label).join('')}amix=inputs=${list.length}:duration=longest:normalize=0,apad,atrim=duration=${duration}${out}`;
+  const music = sounds.filter(s => s.role === 'music');
+  const voice = sounds.filter(s => s.role === 'voice');
+  if (!ducking?.enabled || !music.length || !voice.length) return [mix(sounds, '[aout]')];
+  const depth = Math.max(1, Math.min(15, Math.abs(ducking.duckDb ?? 12)));
+  const ratio = num(Math.min(20, 16 / (16 - depth)));
+  const attack = Math.max(1, Math.min(2000, ducking.attackMs ?? 25));
+  const release = Math.max(1, Math.min(9000, ducking.releaseMs ?? 350));
+  return [
+    mix(music, '[musicbus]'),
+    mix(voice, ',asplit[voicekey][voicebus]'),
+    `[musicbus][voicekey]sidechaincompress=threshold=0.02:ratio=${ratio}:attack=${attack}:release=${release}[ducked]`,
+    mix([{ label: '[ducked]' }, { label: '[voicebus]' }, ...sounds.filter(s => s.role === 'other')], '[aout]'),
+  ];
 }
 
 const IMAGE = /\.(png|jpe?g|webp|bmp)$/i;
@@ -230,7 +267,26 @@ const IMAGE = /\.(png|jpe?g|webp|bmp)$/i;
  * `hasAudio(src)` says whether a file carries sound. `subtitles` is the name of
  * an .ass file in ffmpeg's working directory.
  */
-function buildExportArgs({ project, output, options = {}, hasAudio, subtitles }) {
+function videoEncodeArgs(options = {}, hwEncoder = 'libx264') {
+  const crf = Number(options.crf ?? 23);
+  if (hwEncoder === 'h264_videotoolbox') {
+    // Map CRF (16..32, lower=better) to VideoToolbox q:v (85..45, higher=better)
+    const qv = Math.max(40, Math.min(90, Math.round(112 - crf * 2.1)));
+    return ['-c:v', 'h264_videotoolbox', '-q:v', String(qv), '-allow_sw', '1', '-realtime', '0'];
+  }
+  if (hwEncoder === 'h264_nvenc') {
+    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', String(crf)];
+  }
+  if (hwEncoder === 'h264_qsv') {
+    return ['-c:v', 'h264_qsv', '-global_quality', String(crf)];
+  }
+  if (hwEncoder === 'h264_amf') {
+    return ['-c:v', 'h264_amf', '-quality', 'balanced', '-qp_i', String(crf), '-qp_p', String(crf)];
+  }
+  return ['-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(crf), '-threads', '0'];
+}
+
+function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, fontsDir, hwEncoder }) {
   const clips = usedClips(project);
   const duration = num(Math.max(0, ...clips.map(c => c.startTime + c.duration)));
   if (!duration) throw new Error('The timeline is empty.');
@@ -261,23 +317,23 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles })
       const into = transitionInto(clips, c);
       const out = clips.map(other => transitionInto(clips, other)).find(found => found?.from === c.id);
       const shownFor = c.duration + (out && out.type !== 'Fade' ? out.seconds : 0);
-      const slide = into?.type === 'Slide' ? `+W*(1-min(max((t-${num(c.startTime)})/${into.seconds},0),1))` : '';
+      const slide = into?.type === 'Slide' || into?.type === 'Wipe Left'
+        ? `+W*(1-min(max((t-${num(c.startTime)})/${into.seconds},0),1))`
+        : into?.type === 'Wipe Right'
+        ? `-W*(1-min(max((t-${num(c.startTime)})/${into.seconds},0),1))`
+        : '';
       filters.push(`[${index}:v]${visualChain(c, size, { fps, into, out, effects: own })}[layer${index}]`);
       filters.push(`[${canvas}][layer${index}]overlay=x='(W-w)/2+(${animation(c, 'x', local, k) ?? num((t.x ?? 0) * k)})${shakeX}${slide}':y='(H-h)/2+(${animation(c, 'y', local, k) ?? num((t.y ?? 0) * k)})${shakeY}':eof_action=pass:enable='between(t,${num(c.startTime)},${num(c.startTime + shownFor)})'[${next}]`);
       canvas = next;
     }
     if (!image && !c.freeze && !trackOf(project, c).muted && hasAudio(c.src)) {
       filters.push(`[${index}:a]${audioChain(c)}[sound${index}]`);
-      sounds.push(`[sound${index}]`);
+      sounds.push({ label: `[sound${index}]`, role: duckingRole(c) });
     }
     index++;
   }
 
-  // captions are drawn first, so that effect clips change them along with the picture
-  if (subtitles) {
-    filters.push(`[${canvas}]ass=${subtitles}[captioned]`);
-    canvas = 'captioned';
-  }
+  // effect clips work on the finished picture, below the captions
   clips.filter(c => c.type === 'effect').forEach((c, n) => {
     const local = `(t-${num(c.startTime)})`;
     const fx = buildFfmpegEffectFilters(effectsOf(c), { time: local, k, id: `adjust${n}` });
@@ -294,13 +350,15 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles })
     canvas = `adjusted${n}`;
   });
 
-  filters.push(`[${canvas}]format=yuv420p[vout]`);
-  if (sounds.length) filters.push(`${sounds.join('')}amix=inputs=${sounds.length}:duration=longest:normalize=0,apad,atrim=duration=${duration}[aout]`);
+  const escFonts = fontsDir ? String(fontsDir).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'") : '';
+  const assFilter = subtitles ? (escFonts ? `ass=${subtitles}:fontsdir='${escFonts}',` : `ass=${subtitles},`) : '';
+  filters.push(`[${canvas}]${assFilter}format=yuv420p[vout]`);
+  if (sounds.length) filters.push(...mixSounds(sounds, project.autoDucking, duration));
 
   const args = ['-y', ...inputs, '-filter_complex', filters.join(';'), '-map', '[vout]'];
   if (sounds.length) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
-  args.push('-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(options.crf ?? 23),
-    '-r', String(fps), '-t', String(duration), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output);
+  const vArgs = hwEncoder ? videoEncodeArgs(options, hwEncoder) : ['-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(options.crf ?? 23)];
+  args.push(...vArgs, '-r', String(fps), '-t', String(duration), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output);
   return { args, duration };
 }
 
@@ -318,7 +376,7 @@ function capture(command, args) {
 }
 
 /** Renders to a temporary file first, so a cancel or failure leaves `output` untouched. */
-function exportTimeline({ project, output, options = {}, subtitles }, onProgress = () => {}, ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg') {
+function exportTimeline({ project, output, options = {}, subtitles }, onProgress = () => {}, ffmpeg = ffmpegBinary()) {
   let child;
   let cancelled = false;
   const stopIfCancelled = () => { if (cancelled) throw new Error('Export cancelled'); };
@@ -341,11 +399,11 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
     const partial = `${output}.part.mp4`;
     try {
       if (subtitles) fs.writeFileSync(path.join(work, 'captions.ass'), subtitles, 'utf8');
-      const bundledFonts = path.join(process.cwd(), 'assets', 'fonts');
-      const fontDirs = [bundledFonts, '/Library/Fonts', '/System/Library/Fonts', '/usr/share/fonts', '/usr/local/share/fonts', 'C:\\Windows\\Fonts'].filter(fs.existsSync);
-      const fontsdir = fontDirs[0];
-      if (!fontsdir) console.warn('[captions] No font directory found; libass will use its fallback font.');
-      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && `captions.ass${fontsdir ? `:fontsdir='${fontsdir.replace(/\\/g, '\\\\').replace(/:/g, '\\:')}'` : ''}` });
+      const bundledFonts = path.join(__dirname, '..', 'public', 'fonts');
+      const fontsDir = fs.existsSync(bundledFonts) ? bundledFonts : undefined;
+      const profile = getDeviceProfile();
+      const hwEncoder = options.hardwareAcceleration === false ? 'libx264' : profile.hwEncoder;
+      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass', fontsDir, hwEncoder });
       await new Promise((resolve, reject) => {
         child = spawn(ffmpeg, args, { cwd: work });
         let buffer = '';
@@ -378,4 +436,4 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
   };
 }
 
-module.exports = { exportTimeline, buildExportArgs, buildFfmpegEffectFilters, buildAudioDuckingChain, frameSize, unsupported };
+module.exports = { exportTimeline, buildExportArgs, buildFfmpegEffectFilters, frameSize, unsupported };

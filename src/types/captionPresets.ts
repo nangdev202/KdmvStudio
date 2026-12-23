@@ -262,4 +262,28 @@ export const CAPTION_STYLE_PRESETS: CaptionStylePreset[] = [
     },
     yOffsetPx: -44,
   },
+  {
+    id: 'yellow-hook', name: 'Yellow Hook', category: 'creator', badgeHex: '#FFD84D',
+    style: { fontFamily: 'Kantumruy Pro', fontSize: 52, color: '#FFD84D', strokeColor: '#0F0F12', strokeWidth: 4, inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: false },
+  },
+  {
+    id: 'mint-note', name: 'Mint Note', category: 'classroom', badgeHex: '#7CF2C2',
+    style: { fontFamily: 'Kantumruy Pro', fontSize: 40, color: '#7CF2C2', strokeColor: '#0F0F12', strokeWidth: 3, inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: false },
+  },
+  {
+    id: 'alert-red', name: 'Alert Red', category: 'creator', badgeHex: '#FF6B6B',
+    style: { fontFamily: 'Kantumruy Pro', fontSize: 50, color: '#FF6B6B', strokeColor: '#0F0F12', strokeWidth: 4, inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: false },
+  },
+  {
+    id: 'cyan-box', name: 'Cyan Box', category: 'lower-third', badgeHex: '#00C4CC',
+    style: { fontFamily: 'Inter', fontSize: 36, color: '#00C4CC', strokeColor: '#0F0F12', strokeWidth: 0, backgroundColor: '#222228', inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: false },
+  },
+  {
+    id: 'siemreap-clean', name: 'Siemreap Clean', category: 'classroom', badgeHex: '#F4F4F6',
+    style: { fontFamily: 'Khmer OS Siemreap', fontSize: 42, color: '#F4F4F6', strokeColor: '#0F0F12', strokeWidth: 2, inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: false },
+  },
+  {
+    id: 'sing-along', name: 'Sing Along', category: 'karaoke', badgeHex: '#FFD84D',
+    style: { fontFamily: 'Kantumruy Pro', fontSize: 48, color: '#FFD84D', strokeColor: '#0F0F12', strokeWidth: 3, inAnim: 'fade' as TextAnimationPreset, outAnim: 'fade' as TextAnimationPreset, loopAnim: 'none' as TextAnimationPreset, animDurationSec: 0.2, karaokeHighlight: true },
+  },
 ];

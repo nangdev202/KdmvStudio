@@ -7,6 +7,7 @@ interface EditorStore {
   page: Page;
   state: EditorState;
   go: (page: Page) => void;
+  openTranslator: () => void;
   setTab: (activeTab: AssetTab) => void;
   togglePlay: () => void;
   setRatio: (aspectRatio: AspectRatio) => void;
@@ -20,6 +21,7 @@ export const useEditorStore = create<EditorStore>(set => {
     page: 'home',
     state: { activeTab: 'Media', selectedClipId: null, isPlaying: false, aspectRatio: '16:9', zoom: 100 },
     go: page => { patch({ isPlaying: false }); set({ page }); },
+    openTranslator: () => set(s => ({ page: 'editor', state: { ...s.state, isPlaying: false, activeTab: 'Translate' } })),
     setTab: activeTab => patch({ activeTab }),
     togglePlay: () => set(s => ({ state: { ...s.state, isPlaying: !s.state.isPlaying } })),
     setRatio: aspectRatio => patch({ aspectRatio }),

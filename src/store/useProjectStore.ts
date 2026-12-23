@@ -6,17 +6,15 @@ import { fileName, isLocalPath, mediaKind } from '../utils/media';
 import { useTimelineStore, type TimelineTrack } from './useTimelineStore';
 import { useMediaStore, type MediaItem } from './useMediaStore';
 import { useEditorStore } from './editorStore';
-import { readPresets } from '../utils/effectPresets';
-import type { CustomEffectPreset, CustomCaptionPreset } from '../types/projectFile';
 
 export interface RecentProject { path: string; name: string; openedAt: string; }
-interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; customEffectPresets?: CustomEffectPreset[]; customCaptionPresets?: CustomCaptionPreset[]; }
+interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; }
 
 const nameOf = (path: string) => fileName(path).replace(/\.capproj$/i, '');
 const defaultTracks = useTimelineStore.getState().tracks;
 const current = () => {
-  const { tracks, clips, beatMarkers, customEffectPresets } = useTimelineStore.getState();
-  return { tracks, clips, beatMarkers, customEffectPresets, customCaptionPresets: useTimelineStore.getState().customCaptionPresets, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio };
+  const { tracks, clips, beatMarkers } = useTimelineStore.getState();
+  return { tracks, clips, beatMarkers, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio };
 };
 let saved: ReturnType<typeof current> | null = current();
 
@@ -32,10 +30,9 @@ function apply(project: SavedProject) {
   const tracks = project.tracks?.length ? project.tracks : defaultTracks;
   useTimelineStore.setState({
     // projects saved before the effect track get one
-    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [], customEffectPresets: readPresets(project.customEffectPresets),
+    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [],
     past: [], future: [], selectedClipId: null, currentTime: 0, playheadTime: 0,
   });
-  useTimelineStore.getState().hydrateCustomCaptionPresets(project.customCaptionPresets);
   // Projects saved without a media list still get their files back from the clips.
   const media = project.media ?? [...new Map(project.clips.filter(c => isLocalPath(c.src) && mediaKind(c.src))
     .map(c => [c.src, { id: crypto.randomUUID(), path: c.src, name: c.name, kind: mediaKind(c.src)!, duration: c.outPoint }])).values()];
@@ -49,6 +46,7 @@ interface ProjectStore {
   filePath?: string;
   notice: string;
   recent: RecentProject[];
+  setTitle: (title: string) => void;
   newProject: () => void;
   newFromTemplate: (clips: Omit<TimelineClipState, 'id'>[], ratio: AspectRatio) => void;
   openProject: (path?: string) => Promise<void>;
@@ -64,6 +62,10 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
     title: 'Untitled project',
     notice: '',
     recent: load<RecentProject[]>('kdmv.recent', []),
+    setTitle: (next) => {
+      const clean = next.trim();
+      if (clean) set({ title: clean });
+    },
     newProject: () => {
       if (!mayDiscard()) return;
       apply({ clips: [] });
@@ -83,8 +85,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
       try {
         const result = path ? await window.kdmv.openProjectPath(path) : await window.kdmv.openProject();
         if (!result.ok || !result.file || !result.filePath) return;
-        // a file keeps the presets beside the project
-        apply({ ...result.file.project, customEffectPresets: result.file.customEffectPresets, customCaptionPresets: result.file.customCaptionPresets });
+        apply(result.file.project);
         remember(result.filePath);
         const missing = result.missingMedia ?? [];
         set({ title: nameOf(result.filePath), filePath: result.filePath, notice: missing.length ? `Missing files: ${missing.map(m => m.fileName).join(', ')}` : '' });

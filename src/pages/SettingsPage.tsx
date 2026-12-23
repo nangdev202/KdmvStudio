@@ -1,36 +1,900 @@
 import { useCallback, useEffect, useState } from 'react';
+import {
+  Captions,
+  Check,
+  Cpu,
+  Download,
+  Eye,
+  EyeOff,
+  FileText,
+  FolderOpen,
+  HardDrive,
+  Languages,
+  Mic,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
 import { PageShell } from './PageShell';
-import { Button } from '../components/ui/Button';
 import { SliderInput } from '../components/ui/SliderInput';
 import { useSettingsStore, type ExportDefaults } from '../store/useSettingsStore';
+import { useTranslatorStore } from '../store/useTranslatorStore';
+import { useEditorStore } from '../store/editorStore';
+import { useTimelineStore } from '../store/useTimelineStore';
+import type { AspectRatio } from '../types/editor';
+
+type SettingsSection = 'general' | 'captions' | 'translate' | 'voice' | 'export' | 'system';
+
+const SECTIONS: Array<{ id: SettingsSection; label: string; desc: string; icon: React.ElementType }> = [
+  { id: 'general', label: 'General & Editor', desc: 'Canvas, timeline & autosave', icon: SlidersHorizontal },
+  { id: 'captions', label: 'Whisper & Captions', desc: 'Speech-to-text & styling', icon: Captions },
+  { id: 'translate', label: 'Gemini Translation', desc: 'API key, model & prompt', icon: Languages },
+  { id: 'voice', label: 'Khmer Voice & VoxCPM2', desc: 'Edge TTS, local AI & mix', icon: Mic },
+  { id: 'export', label: 'Export Defaults', desc: 'Resolution, FPS & quality', icon: Download },
+  { id: 'system', label: 'System & Hardware', desc: 'GPU encoder, FFmpeg & cache', icon: HardDrive },
+];
+
+const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: string; label: string }>> = {
+  edge_tts: [
+    { id: 'km-KH-PisethNeural', label: 'Piseth (Khmer Male)' },
+    { id: 'km-KH-SreymomNeural', label: 'Sreymom (Khmer Female)' },
+  ],
+  gtts: [{ id: 'km-gtts-standard', label: 'Google Khmer (Standard)' }],
+  voxcpm2: [
+    { id: 'voxcpm2-default', label: 'VoxCPM2 Default / Cloned' },
+    { id: 'voxcpm2-male', label: 'VoxCPM2 Narrator (Male)' },
+    { id: 'voxcpm2-female', label: 'VoxCPM2 Narrator (Female)' },
+  ],
+};
+
+function ToggleRow({
+  title,
+  desc,
+  checked,
+  disabled,
+  onChange,
+}: {
+  title: string;
+  desc: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="stg-row">
+      <div className="stg-row-copy">
+        <b>{title}</b>
+        <span>{desc}</span>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        className={`stg-switch ${checked ? 'on' : ''}`}
+        onClick={() => onChange(!checked)}
+      >
+        <i />
+      </button>
+    </div>
+  );
+}
+
+function SegmentedPills<T extends string | number>({
+  options,
+  value,
+  onChange,
+}: {
+  options: Array<{ value: T; label: string; sub?: string }>;
+  value: T;
+  onChange: (val: T) => void;
+}) {
+  return (
+    <div className="stg-pills">
+      {options.map((opt) => (
+        <button
+          key={String(opt.value)}
+          type="button"
+          className={`stg-pill-btn ${value === opt.value ? 'active' : ''}`}
+          onClick={() => onChange(opt.value)}
+        >
+          <b>{opt.label}</b>
+          {opt.sub && <span>{opt.sub}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
 
 export function SettingsPage() {
-  const { resolution, fps, preset, crf, autosaveFile, update } = useSettingsStore();
-  const [ffmpeg, setFfmpeg] = useState('Checking…');
-  const [cache, setCache] = useState('');
-  const check = useCallback(async () => {
-    if (!window.kdmv) return setFfmpeg('Available only in the desktop app.');
-    setFfmpeg('Checking…');
+  const settings = useSettingsStore();
+  const translatorSettings = useTranslatorStore((s) => s.settings);
+  const patchTranslator = useTranslatorStore((s) => s.patchSettings);
+  const hydrateTranslator = useTranslatorStore((s) => s.hydrateConfig);
+  const setRatio = useEditorStore((s) => s.setRatio);
+  const timeline = useTimelineStore();
+
+  const [section, setSection] = useState<SettingsSection>('general');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [ffmpegInfo, setFfmpegInfo] = useState<{
+    checked: boolean;
+    installed: boolean;
+    version?: string;
+    canDrawText?: boolean;
+    path?: string;
+  }>({ checked: false, installed: false });
+  const [deviceInfo, setDeviceInfo] = useState<Awaited<ReturnType<NonNullable<typeof window.kdmv>['deviceProfile']>> | null>(
+    null
+  );
+  const [cacheMsg, setCacheMsg] = useState('');
+  const [savedNotice, setSavedNotice] = useState('');
+
+  const checkFfmpeg = useCallback(async () => {
+    if (!window.kdmv?.ffmpegStatus) {
+      setFfmpegInfo({ checked: true, installed: false });
+      return;
+    }
     const status = await window.kdmv.ffmpegStatus();
-    setFfmpeg(!status.installed ? 'Not installed. Export needs it: run "brew install ffmpeg" in Terminal.'
-      : status.canDrawText ? `Ready (version ${status.version}).` : `Version ${status.version} is installed but cannot draw text. Try "brew install ffmpeg-full".`);
+    setFfmpegInfo({ checked: true, ...status });
+    if (window.kdmv.deviceProfile) {
+      const prof = await window.kdmv.deviceProfile(true);
+      setDeviceInfo(prof);
+    }
   }, []);
-  useEffect(() => { void check(); }, [check]);
-  const clear = async () => {
-    if (!window.kdmv) return;
-    const { freedBytes } = await window.kdmv.clearProxyCache();
-    setCache(`Freed ${(freedBytes / 1e6).toFixed(1)} MB.`);
+
+  useEffect(() => {
+    void hydrateTranslator();
+    void checkFfmpeg();
+  }, [hydrateTranslator, checkFfmpeg]);
+
+  const flashSaved = (msg = 'Changes saved') => {
+    setSavedNotice(msg);
+    window.setTimeout(() => setSavedNotice(''), 2000);
   };
-  return <PageShell title="Settings">
-    <section className="page-card"><h2>Export defaults</h2>
-      <label className="modal-field">Resolution<select className="design-select" value={resolution} onChange={e => update({ resolution: e.target.value as ExportDefaults['resolution'] })}><option>720p</option><option>1080p</option><option>4K</option></select></label>
-      <label className="modal-field">Frames per second<select className="design-select" value={fps} onChange={e => update({ fps: Number(e.target.value) as ExportDefaults['fps'] })}><option value="24">24</option><option value="30">30</option><option value="60">60</option></select></label>
-      <label className="modal-field">Encoding speed<select className="design-select" value={preset} onChange={e => update({ preset: e.target.value as ExportDefaults['preset'] })}><option value="veryfast">Fast, larger file</option><option value="medium">Balanced</option><option value="slow">Slow, smaller file</option></select></label>
-      <SliderInput label="Quality (CRF, lower is better)" value={crf} min={16} max={32} onChange={value => update({ crf: value })} />
-    </section>
-    <section className="page-card"><h2>Autosave</h2><p>Your work is always kept on this computer and comes back when you reopen the app.</p>
-      <label className="check"><input type="checkbox" checked={autosaveFile} onChange={e => update({ autosaveFile: e.target.checked })} /> Also save changes to the project file, once it has one</label></section>
-    <section className="page-card"><h2>FFmpeg</h2><p>{ffmpeg}</p><Button onClick={() => void check()}>Check again</Button></section>
-    <section className="page-card"><h2>Storage</h2><p>Preview copies of large videos are cached on this computer.</p><Button onClick={() => void clear()}>Clear preview cache</Button>{cache && <p className="muted">{cache}</p>}</section>
-  </PageShell>;
+
+  const applyDeviceAutoTune = () => {
+    if (!deviceInfo) return;
+    const rec = deviceInfo.recommended;
+    settings.update({
+      hardwareAcceleration: rec.hardwareAcceleration,
+      preset: rec.exportPreset,
+    });
+    patchTranslator({
+      asrModel: rec.whisperModel,
+      voxcpmDevice: rec.voxcpmDevice,
+    });
+    flashSaved(`Auto-tuned for ${deviceInfo.cpuModel} (${deviceInfo.tier.toUpperCase()})`);
+  };
+
+  const clearCache = async () => {
+    if (!window.kdmv?.clearProxyCache) return;
+    const { freedBytes } = await window.kdmv.clearProxyCache();
+    setCacheMsg(`Freed ${(freedBytes / 1e6).toFixed(1)} MB of cached preview proxies.`);
+  };
+
+  const handleResetAll = () => {
+    settings.resetDefaults();
+    patchTranslator({
+      sourceLanguage: 'auto',
+      asrModel: 'small',
+      geminiModel: 'gemini-2.5-flash',
+      batchSize: 25,
+      ttsProvider: 'edge_tts',
+      khmerVoice: 'km-KH-PisethNeural',
+      speechSpeed: 1.0,
+      bgAudioVolume: 0.2,
+      muteOriginalAudio: false,
+      burnSubtitles: false,
+      voxcpmModelPath: 'openbmb/VoxCPM2',
+      voxcpmDevice: 'auto',
+      voxcpmSteps: 10,
+      voxcpmStylePrompt: '',
+      voxcpmRefWav: '',
+    });
+    flashSaved('All settings reset to defaults (API key preserved)');
+  };
+
+  const voices = VOICES_BY_PROVIDER[translatorSettings.ttsProvider] ?? VOICES_BY_PROVIDER.edge_tts;
+
+  return (
+    <PageShell title="Settings">
+      <div className="stg-layout">
+        {/* Left Category Rail */}
+        <aside className="stg-nav" aria-label="Settings categories">
+          <div className="stg-nav-list">
+            {SECTIONS.map(({ id, label, desc, icon: Icon }) => (
+              <button
+                key={id}
+                className={`stg-nav-btn ${section === id ? 'active' : ''}`}
+                onClick={() => setSection(id)}
+              >
+                <div className="stg-nav-icon">
+                  <Icon size={16} />
+                </div>
+                <div className="stg-nav-copy">
+                  <b>{label}</b>
+                  <span>{desc}</span>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {deviceInfo && (
+            <button
+              type="button"
+              className="stg-nav-device"
+              onClick={() => setSection('system')}
+              title="View hardware & performance tuning"
+            >
+              <div className="stg-nav-device-top">
+                <Cpu size={13} />
+                <span>{deviceInfo.cpuModel}</span>
+                <em className="stg-tier-pill">{deviceInfo.tier.toUpperCase()}</em>
+              </div>
+              <small>
+                {deviceInfo.cpuCores} cores · {deviceInfo.ramGb} GB · {deviceInfo.hwEncoder}
+              </small>
+            </button>
+          )}
+        </aside>
+
+        {/* Right Content Area */}
+        <div className="stg-content">
+          {savedNotice && (
+            <div className="stg-toast">
+              <Check size={14} /> {savedNotice}
+            </div>
+          )}
+
+          {section === 'general' && (
+            <section className="stg-panel">
+              <header className="stg-panel-head">
+                <div className="stg-panel-icon">
+                  <SlidersHorizontal size={18} />
+                </div>
+                <div>
+                  <h2>General &amp; Editor Workspace</h2>
+                  <p>Default canvas framing, timeline intelligence, and automatic project backups.</p>
+                </div>
+              </header>
+
+              <div className="stg-block">
+                <span className="stg-field-label">Default Canvas Aspect Ratio</span>
+                <SegmentedPills<AspectRatio>
+                  value={settings.defaultAspectRatio}
+                  options={[
+                    { value: '16:9', label: '16:9', sub: 'YouTube' },
+                    { value: '9:16', label: '9:16', sub: 'TikTok / Reels' },
+                    { value: '1:1', label: '1:1', sub: 'Square' },
+                    { value: '4:3', label: '4:3', sub: 'Classic' },
+                  ]}
+                  onChange={(r) => {
+                    settings.update({ defaultAspectRatio: r });
+                    setRatio(r);
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <div className="stg-rows">
+                <ToggleRow
+                  title="Auto-Add Subtitles to Timeline"
+                  desc="Stream transcribed & translated Khmer subtitles live onto the Timeline track."
+                  checked={settings.autoSyncSubtitlesToTimeline}
+                  onChange={(v) => {
+                    settings.update({ autoSyncSubtitlesToTimeline: v });
+                    flashSaved();
+                  }}
+                />
+                <ToggleRow
+                  title="Magnetic Timeline Snapping"
+                  desc="Snap clips, trims, and captions cleanly to playhead, edges, and beat markers."
+                  checked={settings.defaultSnapEnabled}
+                  onChange={(v) => {
+                    settings.update({ defaultSnapEnabled: v });
+                    if (timeline.snapEnabled !== v) timeline.toggleSnap();
+                    flashSaved();
+                  }}
+                />
+                <ToggleRow
+                  title="Auto-Duck Background Music"
+                  desc="Automatically lower music tracks whenever dialogue or Khmer voiceover speaks."
+                  checked={settings.defaultAutoDucking}
+                  onChange={(v) => {
+                    settings.update({ defaultAutoDucking: v });
+                    timeline.setAutoDucking({ enabled: v });
+                    flashSaved();
+                  }}
+                />
+                <ToggleRow
+                  title="Autosave Project File (.capproj)"
+                  desc="Keep your saved project file updated automatically as you edit."
+                  checked={settings.autosaveFile}
+                  onChange={(v) => {
+                    settings.update({ autosaveFile: v });
+                    flashSaved();
+                  }}
+                />
+              </div>
+            </section>
+          )}
+
+          {section === 'captions' && (
+            <section className="stg-panel">
+              <header className="stg-panel-head">
+                <div className="stg-panel-icon">
+                  <Captions size={18} />
+                </div>
+                <div>
+                  <h2>Whisper Speech-to-Text &amp; Captions</h2>
+                  <p>Tune local Whisper transcription speed/accuracy and on-screen Khmer subtitle layout.</p>
+                </div>
+              </header>
+
+              <div className="stg-block">
+                <span className="stg-field-label">Whisper ASR Model</span>
+                <SegmentedPills<'tiny' | 'base' | 'small' | 'medium'>
+                  value={translatorSettings.asrModel}
+                  options={[
+                    { value: 'tiny', label: 'Tiny', sub: '~6× Fast' },
+                    { value: 'base', label: 'Base', sub: '~3× Fast' },
+                    { value: 'small', label: 'Small', sub: 'Balanced' },
+                    { value: 'medium', label: 'Medium', sub: 'Best' },
+                  ]}
+                  onChange={(m) => {
+                    patchTranslator({ asrModel: m });
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <div className="stg-grid-2">
+                <label className="stg-input-group">
+                  <span>Default Speech Language</span>
+                  <select
+                    className="stg-select"
+                    value={translatorSettings.sourceLanguage}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      patchTranslator({ sourceLanguage: val });
+                      if (val === 'auto' || val === 'en' || val === 'km') settings.update({ sourceLanguage: val });
+                      flashSaved();
+                    }}
+                  >
+                    <option value="auto">Auto-detect</option>
+                    <option value="en">English (en)</option>
+                    <option value="km">Khmer (km)</option>
+                    <option value="zh">Chinese (zh)</option>
+                    <option value="th">Thai (th)</option>
+                    <option value="vi">Vietnamese (vi)</option>
+                    <option value="ja">Japanese (ja)</option>
+                    <option value="ko">Korean (ko)</option>
+                  </select>
+                </label>
+
+                <label className="stg-input-group">
+                  <span>Captions Modal Engine</span>
+                  <select
+                    className="stg-select"
+                    value={settings.engine}
+                    onChange={(e) => {
+                      settings.update({ engine: e.target.value as 'builtin' | 'gemini' });
+                      flashSaved();
+                    }}
+                  >
+                    <option value="builtin">On-device (Private)</option>
+                    <option value="gemini">Gemini API</option>
+                  </select>
+                </label>
+              </div>
+
+              <div className="stg-rows">
+                <ToggleRow
+                  title="Translate Captions to Khmer"
+                  desc="Automatically generate Khmer translations when creating timeline captions."
+                  checked={settings.translateToKhmer}
+                  onChange={(v) => settings.update({ translateToKhmer: v })}
+                />
+                <ToggleRow
+                  title="Bilingual Subtitles"
+                  desc="Display both Khmer and the original source line stacked on screen."
+                  checked={settings.bilingual}
+                  onChange={(v) => settings.update({ bilingual: v })}
+                />
+                <ToggleRow
+                  title="Karaoke Word Highlighting"
+                  desc="Highlight each spoken word as the playhead advances."
+                  checked={settings.karaokeHighlight}
+                  onChange={(v) => settings.update({ karaokeHighlight: v })}
+                />
+                <ToggleRow
+                  title="Speaker Detection"
+                  desc="Label different speakers automatically in multi-person videos."
+                  checked={settings.speakerDetection}
+                  onChange={(v) => settings.update({ speakerDetection: v })}
+                />
+              </div>
+
+              <div className="stg-sliders">
+                <SliderInput
+                  label="Chars / line"
+                  value={settings.maxCharsPerLine}
+                  min={18}
+                  max={42}
+                  onChange={(value) => settings.update({ maxCharsPerLine: value })}
+                />
+                <SliderInput
+                  label="Max lines"
+                  value={settings.maxLines}
+                  min={1}
+                  max={2}
+                  step={1}
+                  onChange={(value) => settings.update({ maxLines: value === 1 ? 1 : 2 })}
+                />
+              </div>
+            </section>
+          )}
+
+          {section === 'translate' && (
+            <section className="stg-panel">
+              <header className="stg-panel-head">
+                <div className="stg-panel-icon">
+                  <Languages size={18} />
+                </div>
+                <div>
+                  <h2>Gemini Khmer Translation</h2>
+                  <p>Natural, conversational spoken Khmer timed to each subtitle segment. Saved locally.</p>
+                </div>
+              </header>
+
+              <label className="stg-input-group">
+                <span>Gemini API Key</span>
+                <div className="stg-input-action">
+                  <input
+                    className="stg-input"
+                    type={showApiKey ? 'text' : 'password'}
+                    placeholder="AIza…"
+                    value={translatorSettings.geminiApiKey}
+                    onChange={(e) => patchTranslator({ geminiApiKey: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className="stg-btn-ghost"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    title={showApiKey ? 'Hide key' : 'Show key'}
+                  >
+                    {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </label>
+
+              <div className="stg-grid-2">
+                <label className="stg-input-group">
+                  <span>Gemini Model</span>
+                  <select
+                    className="stg-select"
+                    value={translatorSettings.geminiModel}
+                    onChange={(e) => {
+                      patchTranslator({ geminiModel: e.target.value });
+                      flashSaved();
+                    }}
+                  >
+                    <option value="gemini-2.5-flash">gemini-2.5-flash (Fastest)</option>
+                    <option value="gemini-2.5-pro">gemini-2.5-pro (Highest Quality)</option>
+                    <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                  </select>
+                </label>
+
+                <label className="stg-input-group">
+                  <span>Batch Size (segments per call)</span>
+                  <input
+                    className="stg-input"
+                    type="number"
+                    min={5}
+                    max={50}
+                    value={translatorSettings.batchSize}
+                    onChange={(e) =>
+                      patchTranslator({ batchSize: Math.max(5, Math.min(50, Number(e.target.value) || 25)) })
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="stg-callout">
+                <div>
+                  <b>Custom Translation Prompt</b>
+                  <span>Edit <code>prompts/translate.txt</code> anytime to customize Khmer tone, slang, or formality.</span>
+                </div>
+                <button
+                  type="button"
+                  className="stg-btn-secondary"
+                  onClick={() => void window.kdmv?.translatorOpenPrompt()}
+                >
+                  <FileText size={14} /> Open Prompt File
+                </button>
+              </div>
+            </section>
+          )}
+
+          {section === 'voice' && (
+            <section className="stg-panel">
+              <header className="stg-panel-head">
+                <div className="stg-panel-icon">
+                  <Mic size={18} />
+                </div>
+                <div>
+                  <h2>Khmer Voice, Dubbing &amp; Local VoxCPM2</h2>
+                  <p>Switch between cloud neural Khmer voices or local VoxCPM2 voice synthesis &amp; cloning.</p>
+                </div>
+              </header>
+
+              <div className="stg-block">
+                <span className="stg-field-label">TTS Engine Provider</span>
+                <SegmentedPills<'edge_tts' | 'voxcpm2' | 'gtts'>
+                  value={translatorSettings.ttsProvider}
+                  options={[
+                    { value: 'edge_tts', label: 'Edge TTS', sub: 'Cloud Neural' },
+                    { value: 'voxcpm2', label: 'VoxCPM2', sub: 'Local AI + Clone' },
+                    { value: 'gtts', label: 'gTTS', sub: 'Google' },
+                  ]}
+                  onChange={(nextP) => {
+                    patchTranslator({ ttsProvider: nextP, khmerVoice: VOICES_BY_PROVIDER[nextP][0].id });
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <label className="stg-input-group">
+                <span>Default Voice</span>
+                <select
+                  className="stg-select"
+                  value={translatorSettings.khmerVoice}
+                  onChange={(e) => {
+                    patchTranslator({ khmerVoice: e.target.value });
+                    flashSaved();
+                  }}
+                >
+                  {voices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="stg-sliders">
+                <SliderInput
+                  label="Base Speed (%)"
+                  value={Math.round(translatorSettings.speechSpeed * 100)}
+                  min={75}
+                  max={130}
+                  step={5}
+                  onChange={(v) => patchTranslator({ speechSpeed: Number((v / 100).toFixed(2)) })}
+                />
+                <SliderInput
+                  label="Original BGM (%)"
+                  value={Math.round(translatorSettings.bgAudioVolume * 100)}
+                  min={0}
+                  max={100}
+                  step={5}
+                  onChange={(v) => patchTranslator({ bgAudioVolume: Number((v / 100).toFixed(2)) })}
+                />
+              </div>
+
+              <div className="stg-rows">
+                <ToggleRow
+                  title="Mute Original Video Audio"
+                  desc="Replace original soundtrack completely with the generated Khmer voiceover."
+                  checked={translatorSettings.muteOriginalAudio}
+                  onChange={(v) => patchTranslator({ muteOriginalAudio: v })}
+                />
+                <ToggleRow
+                  title="Burn-in Khmer Subtitles (Noto Sans Khmer)"
+                  desc="Hardcode styled Khmer subtitles into exported dubbed MP4 videos."
+                  checked={translatorSettings.burnSubtitles}
+                  onChange={(v) => patchTranslator({ burnSubtitles: v })}
+                />
+              </div>
+
+              <div className="stg-subbox">
+                <div className="stg-subbox-head">
+                  <Sparkles size={15} />
+                  <div>
+                    <h3>VoxCPM2 Local AI &amp; Voice Cloning</h3>
+                    <span>Runs privately on Apple MPS, NVIDIA CUDA, or CPU.</span>
+                  </div>
+                </div>
+
+                <label className="stg-input-group">
+                  <span>Model ID or Local Folder Path</span>
+                  <input
+                    className="stg-input"
+                    type="text"
+                    placeholder="openbmb/VoxCPM2"
+                    value={translatorSettings.voxcpmModelPath}
+                    onChange={(e) => patchTranslator({ voxcpmModelPath: e.target.value })}
+                  />
+                </label>
+
+                <div className="stg-grid-2">
+                  <label className="stg-input-group">
+                    <span>Compute Device</span>
+                    <select
+                      className="stg-select"
+                      value={translatorSettings.voxcpmDevice}
+                      onChange={(e) =>
+                        patchTranslator({ voxcpmDevice: e.target.value as 'auto' | 'mps' | 'cuda' | 'cpu' })
+                      }
+                    >
+                      <option value="auto">Auto (CUDA → MPS → CPU)</option>
+                      <option value="mps">MPS (Apple Silicon)</option>
+                      <option value="cuda">CUDA (NVIDIA GPU)</option>
+                      <option value="cpu">CPU</option>
+                    </select>
+                  </label>
+                  <label className="stg-input-group">
+                    <span>Inference Steps (4–25)</span>
+                    <input
+                      className="stg-input"
+                      type="number"
+                      min={4}
+                      max={25}
+                      value={translatorSettings.voxcpmSteps}
+                      onChange={(e) =>
+                        patchTranslator({ voxcpmSteps: Math.max(4, Math.min(25, Number(e.target.value) || 10)) })
+                      }
+                    />
+                  </label>
+                </div>
+
+                <label className="stg-input-group">
+                  <span>Voice Design Style Prompt (optional)</span>
+                  <input
+                    className="stg-input"
+                    type="text"
+                    placeholder="e.g. A warm, clear Cambodian narrator"
+                    value={translatorSettings.voxcpmStylePrompt}
+                    onChange={(e) => patchTranslator({ voxcpmStylePrompt: e.target.value })}
+                  />
+                </label>
+
+                <label className="stg-input-group">
+                  <span>Reference Voice Clip for Cloning (optional)</span>
+                  <div className="stg-input-action">
+                    <input
+                      className="stg-input"
+                      type="text"
+                      placeholder="Select .wav / .mp3 voice sample…"
+                      value={translatorSettings.voxcpmRefWav}
+                      onChange={(e) => patchTranslator({ voxcpmRefWav: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="stg-btn-secondary"
+                      onClick={async () => {
+                        const picked = await window.kdmv?.translatorPickAudio();
+                        if (picked) patchTranslator({ voxcpmRefWav: picked });
+                      }}
+                    >
+                      <FolderOpen size={13} /> Browse
+                    </button>
+                    {translatorSettings.voxcpmRefWav && (
+                      <button
+                        type="button"
+                        className="stg-btn-ghost"
+                        onClick={() => patchTranslator({ voxcpmRefWav: '' })}
+                        title="Clear reference clip"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </label>
+
+                <label className="stg-input-group">
+                  <span>Custom Python Executable (optional)</span>
+                  <input
+                    className="stg-input"
+                    type="text"
+                    placeholder="Leave blank to use .venv (or path to Python 3.11 voxcpm env)"
+                    value={translatorSettings.voxcpmPythonPath}
+                    onChange={(e) => patchTranslator({ voxcpmPythonPath: e.target.value })}
+                  />
+                </label>
+              </div>
+            </section>
+          )}
+
+          {section === 'export' && (
+            <section className="stg-panel">
+              <header className="stg-panel-head">
+                <div className="stg-panel-icon">
+                  <Download size={18} />
+                </div>
+                <div>
+                  <h2>Export Defaults</h2>
+                  <p>Default MP4 resolution, frame rate, and quality pre-loaded in the Export modal.</p>
+                </div>
+              </header>
+
+              <div className="stg-block">
+                <span className="stg-field-label">Default Resolution</span>
+                <SegmentedPills<ExportDefaults['resolution']>
+                  value={settings.resolution}
+                  options={[
+                    { value: '720p', label: '720p', sub: 'HD Draft' },
+                    { value: '1080p', label: '1080p', sub: 'Full HD' },
+                    { value: '4K', label: '4K', sub: 'Ultra HD' },
+                  ]}
+                  onChange={(resolution) => {
+                    settings.update({ resolution });
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <div className="stg-block">
+                <span className="stg-field-label">Default Frame Rate</span>
+                <SegmentedPills<ExportDefaults['fps']>
+                  value={settings.fps}
+                  options={[
+                    { value: 24, label: '24 fps', sub: 'Cinema' },
+                    { value: 30, label: '30 fps', sub: 'Standard' },
+                    { value: 60, label: '60 fps', sub: 'Smooth' },
+                  ]}
+                  onChange={(fps) => {
+                    settings.update({ fps });
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <div className="stg-block">
+                <span className="stg-field-label">Software Encoding Speed</span>
+                <SegmentedPills<ExportDefaults['preset']>
+                  value={settings.preset}
+                  options={[
+                    { value: 'veryfast', label: 'Fast', sub: 'veryfast' },
+                    { value: 'medium', label: 'Balanced', sub: 'medium' },
+                    { value: 'slow', label: 'Smallest', sub: 'slow' },
+                  ]}
+                  onChange={(preset) => {
+                    settings.update({ preset });
+                    flashSaved();
+                  }}
+                />
+              </div>
+
+              <div className="stg-sliders">
+                <SliderInput
+                  label="Quality (CRF)"
+                  value={settings.crf}
+                  min={16}
+                  max={32}
+                  onChange={(value) => settings.update({ crf: value })}
+                />
+              </div>
+            </section>
+          )}
+
+          {section === 'system' && (
+            <div className="stg-stack">
+              {/* Hardware Telemetry Hero Card */}
+              <section className="stg-panel stg-hero-panel">
+                <header className="stg-panel-head">
+                  <div className="stg-panel-icon accent">
+                    <Cpu size={18} />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <h2>Device Hardware &amp; Performance</h2>
+                      {deviceInfo && <span className="stg-tier-pill">{deviceInfo.tier.toUpperCase()} TIER</span>}
+                    </div>
+                    <p>KdmvCut automatically scales threads, GPU encoding, and concurrency to match your hardware.</p>
+                  </div>
+                </header>
+
+                {deviceInfo ? (
+                  <>
+                    <div className="stg-device-grid">
+                      <div className="stg-device-stat">
+                        <span>Processor</span>
+                        <b>{deviceInfo.cpuModel}</b>
+                      </div>
+                      <div className="stg-device-stat">
+                        <span>Cores &amp; Memory</span>
+                        <b>
+                          {deviceInfo.cpuCores} cores · {deviceInfo.ramGb} GB RAM
+                        </b>
+                      </div>
+                      <div className="stg-device-stat">
+                        <span>Hardware Encoder</span>
+                        <b className={deviceInfo.hasHwEncoder ? 'stg-ok-text' : ''}>{deviceInfo.hwEncoder}</b>
+                      </div>
+                      <div className="stg-device-stat">
+                        <span>Active AI Scaling</span>
+                        <b>
+                          {deviceInfo.recommended.whisperThreads} Whisper · {deviceInfo.recommended.ttsWorkers}× TTS ·{' '}
+                          {deviceInfo.recommended.geminiWorkers}× Gemini
+                        </b>
+                      </div>
+                    </div>
+
+                    <div className="stg-rows">
+                      <ToggleRow
+                        title={`GPU Hardware Video Encoding (${deviceInfo.hwEncoder})`}
+                        desc="Use your device's dedicated media engine for 5–10× faster exports and editing proxies."
+                        checked={settings.hardwareAcceleration}
+                        disabled={!deviceInfo.hasHwEncoder}
+                        onChange={(v) => {
+                          settings.update({ hardwareAcceleration: v });
+                          flashSaved();
+                        }}
+                      />
+                    </div>
+
+                    <div className="stg-inline-actions">
+                      <button type="button" className="stg-btn-primary" onClick={applyDeviceAutoTune}>
+                        <Sparkles size={14} /> Auto-Tune All Settings for {deviceInfo.cpuModel}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="muted">Detecting device hardware…</p>
+                )}
+              </section>
+
+              {/* FFmpeg Diagnostics */}
+              <section className="stg-panel">
+                <header className="stg-panel-head">
+                  <div className="stg-panel-icon">
+                    <HardDrive size={18} />
+                  </div>
+                  <div>
+                    <h2>FFmpeg Engine &amp; Storage</h2>
+                    <p>Media engine diagnostics, proxy cache cleanup, and settings reset.</p>
+                  </div>
+                </header>
+
+                <div className="stg-status-row">
+                  <span className={`vts-pill ${ffmpegInfo.installed ? 'ok' : 'warn'}`}>
+                    {!ffmpegInfo.checked
+                      ? 'Checking FFmpeg…'
+                      : ffmpegInfo.installed
+                      ? `FFmpeg ${ffmpegInfo.version ?? 'Ready'}`
+                      : 'FFmpeg Not Installed'}
+                  </span>
+                  {ffmpegInfo.installed && (
+                    <span className={`vts-pill ${ffmpegInfo.canDrawText ? 'ok' : 'warn'}`}>
+                      {ffmpegInfo.canDrawText ? 'libass Burn-in: Ready' : 'libass Burn-in: Install ffmpeg-full'}
+                    </span>
+                  )}
+                </div>
+                {ffmpegInfo.path && (
+                  <p className="stg-path-line">
+                    Resolved binary: <code>{ffmpegInfo.path}</code>
+                  </p>
+                )}
+
+                <div className="stg-inline-actions">
+                  <button type="button" className="stg-btn-secondary" onClick={() => void checkFfmpeg()}>
+                    <RefreshCw size={13} /> Re-check FFmpeg
+                  </button>
+                  <button type="button" className="stg-btn-secondary" onClick={() => void clearCache()}>
+                    <Trash2 size={13} /> Clear Preview Proxy Cache
+                  </button>
+                  <button type="button" className="stg-btn-danger-outline" onClick={handleResetAll}>
+                    <RotateCcw size={13} /> Reset All Settings
+                  </button>
+                </div>
+                {cacheMsg && <p className="stg-ok-text" style={{ margin: 0, fontSize: 12 }}>{cacheMsg}</p>}
+              </section>
+            </div>
+          )}
+        </div>
+      </div>
+    </PageShell>
+  );
 }

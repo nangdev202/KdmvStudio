@@ -55,7 +55,7 @@ export function EditTab({ captions, checked, setChecked, targets, scope, onStatu
       }} />
       <span className="timecode">{formatTime(c.startTime)}</span>
       <div>
-        <textarea aria-label="Caption text" key={`a${c.name}`} rows={c.name.split('\n').length} defaultValue={c.name} onBlur={e => { const text = e.target.value.trim(); if (text) patch(c.id, x => retext(x, text)); }} />
+        <textarea aria-label="Caption text" key={`a${c.name}`} rows={Math.max(1, c.name.split('\n').length)} defaultValue={c.name} onBlur={e => { const text = e.target.value.trim(); patch(c.id, x => retext(x, text)); }} />
         <textarea aria-label="Second language" placeholder="Second language (optional)" key={`b${c.secondaryText}`} rows={c.secondaryText?.split('\n').length ?? 1} defaultValue={c.secondaryText ?? ''} onBlur={e => { const text = e.target.value.trim() || undefined; if (text !== c.secondaryText) patch(c.id, x => ({ ...x, secondaryText: text })); }} />
       </div>
       <select className="design-select" aria-label="Speaker" value={c.speakerId ?? ''} onChange={e => setSpeaker(c.id, e.target.value)}>

@@ -1,4 +1,15 @@
-import { FilePlus2, FolderOpen, LayoutTemplate, Play, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  Clock,
+  Cpu,
+  FilePlus2,
+  FolderOpen,
+  Languages,
+  LayoutTemplate,
+  Play,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { PageShell } from './PageShell';
 import { useEditorStore } from '../store/editorStore';
 import { useProjectStore } from '../store/useProjectStore';
@@ -6,22 +17,121 @@ import { useTimelineStore } from '../store/useTimelineStore';
 
 export function HomePage() {
   const { title, recent, notice, newProject, openProject, forget } = useProjectStore();
-  const go = useEditorStore(s => s.go);
-  const clipCount = useTimelineStore(s => s.clips.length);
-  return <PageShell title="Projects">
-    <div className="home-actions">
-      <button onClick={newProject}><FilePlus2 size={22} /><b>New project</b><span>Start with an empty timeline</span></button>
-      <button onClick={() => void openProject()}><FolderOpen size={22} /><b>Open project</b><span>Choose a .capproj file</span></button>
-      <button onClick={() => go('templates')}><LayoutTemplate size={22} /><b>Start from a template</b><span>Titles and frame size set up for you</span></button>
-      {clipCount > 0 && <button onClick={() => go('editor')}><Play size={22} /><b>Continue editing</b><span>{title}, {clipCount} {clipCount === 1 ? 'clip' : 'clips'}</span></button>}
-    </div>
-    {notice && <p className="proxy-error">{notice}</p>}
-    <h2>Recent</h2>
-    {recent.length === 0 ? <p className="muted">Projects you save or open appear here.</p> : <ul className="recent-list">{recent.map(r =>
-      <li key={r.path}>
-        <button className="recent-open" onClick={() => void openProject(r.path)}><b>{r.name}</b><span>{r.path}</span></button>
-        <time>{new Date(r.openedAt).toLocaleDateString()}</time>
-        <button className="icon-btn" title="Remove from this list (the file is kept)" onClick={() => forget(r.path)}><X size={14} /></button>
-      </li>)}</ul>}
-  </PageShell>;
+  const go = useEditorStore((s) => s.go);
+  const openTranslator = useEditorStore((s) => s.openTranslator);
+  const clipCount = useTimelineStore((s) => s.clips.length);
+  const [hwSummary, setHwSummary] = useState<string>('');
+
+  useEffect(() => {
+    window.kdmv
+      ?.deviceProfile()
+      .then((p) => setHwSummary(`${p.cpuModel} · ${p.hwEncoder}`))
+      .catch(() => {});
+  }, []);
+
+  return (
+    <PageShell title="Studio Home">
+      <div className="hm-wrap">
+        {/* Hero Studio Banner */}
+        <div className="hm-hero">
+          <div className="hm-hero-copy">
+            <span className="hm-badge">
+              <Sparkles size={12} /> All-in-One Video Editor &amp; AI Khmer Dubbing
+            </span>
+            <h2>Create, translate, and dub videos in one workspace.</h2>
+            <p>
+              Edit on a multi-track CapCut-style timeline, transcribe speech with Whisper, translate naturally to Khmer
+              with Gemini, and dub with Edge TTS or local VoxCPM2.
+            </p>
+          </div>
+          {hwSummary && (
+            <button type="button" className="hm-hw-pill" onClick={() => go('settings')} title="Open Hardware & Performance Settings">
+              <Cpu size={13} />
+              <span>{hwSummary}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Primary Action Cards */}
+        <div className="hm-grid">
+          <button className="hm-card primary" onClick={newProject}>
+            <div className="hm-card-icon">
+              <FilePlus2 size={20} />
+            </div>
+            <b>New Project</b>
+            <span>Start editing on a fresh multi-track timeline</span>
+          </button>
+
+          <button className="hm-card accent" onClick={openTranslator}>
+            <div className="hm-card-icon">
+              <Languages size={20} />
+            </div>
+            <b>AI Khmer Translator</b>
+            <span>Whisper → Gemini Khmer → AI Voiceover &amp; MP4</span>
+          </button>
+
+          <button className="hm-card" onClick={() => void openProject()}>
+            <div className="hm-card-icon">
+              <FolderOpen size={20} />
+            </div>
+            <b>Open Project</b>
+            <span>Resume a saved .capproj studio project</span>
+          </button>
+
+          <button className="hm-card" onClick={() => go('templates')}>
+            <div className="hm-card-icon">
+              <LayoutTemplate size={20} />
+            </div>
+            <b>Templates</b>
+            <span>Ready-made titles and social aspect ratios</span>
+          </button>
+
+          {clipCount > 0 && (
+            <button className="hm-card resume" onClick={() => go('editor')}>
+              <div className="hm-card-icon">
+                <Play size={20} />
+              </div>
+              <b>Continue Editing</b>
+              <span>
+                {title} · {clipCount} {clipCount === 1 ? 'clip' : 'clips'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {notice && <p className="proxy-error">{notice}</p>}
+
+        {/* Recent Projects Panel */}
+        <section className="stg-panel" style={{ marginTop: 6 }}>
+          <div className="hm-recent-head">
+            <Clock size={15} />
+            <h3>Recent Projects</h3>
+            <span className="vts-count-pill">{recent.length}</span>
+          </div>
+          {recent.length === 0 ? (
+            <div className="hm-empty">Projects you save or open will appear here for one-click access.</div>
+          ) : (
+            <ul className="hm-recent-list">
+              {recent.map((r) => (
+                <li key={r.path}>
+                  <button className="hm-recent-open" onClick={() => void openProject(r.path)}>
+                    <b>{r.name}</b>
+                    <span>{r.path}</span>
+                  </button>
+                  <time>{new Date(r.openedAt).toLocaleDateString()}</time>
+                  <button
+                    className="vts-row-del"
+                    title="Remove from recent list (keeps file on disk)"
+                    onClick={() => forget(r.path)}
+                  >
+                    <X size={14} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </PageShell>
+  );
 }

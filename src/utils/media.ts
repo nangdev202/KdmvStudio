@@ -1,9 +1,13 @@
 export type MediaKind = 'video' | 'audio' | 'image';
-const KINDS: Record<MediaKind, RegExp> = { video: /\.(mp4|m4v|mov|webm|mkv)$/i, audio: /\.(mp3|wav|m4a|aac|ogg|flac)$/i, image: /\.(png|jpe?g|webp|bmp)$/i };
+const KINDS: Record<MediaKind, RegExp> = { video: /\.(mp4|m4v|mov|webm|mkv|avi)$/i, audio: /\.(mp3|wav|m4a|aac|ogg|flac)$/i, image: /\.(png|jpe?g|webp|bmp|svg)$/i };
 
-export const mediaKind = (path: string): MediaKind | null => (Object.keys(KINDS) as MediaKind[]).find(k => KINDS[k].test(path)) ?? null;
+export const mediaKind = (path: string): MediaKind | null => {
+  if (path.startsWith('data:image/')) return 'image';
+  return (Object.keys(KINDS) as MediaKind[]).find(k => KINDS[k].test(path)) ?? null;
+};
 export const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
 export const isLocalPath = (src: string) => /^(\/|[A-Za-z]:[\\/])/.test(src);
+export const isMediaSource = (src: string) => isLocalPath(src) || src.startsWith('data:image/') || src.startsWith('blob:');
 export const mediaUrl = (src: string) => (isLocalPath(src) ? `kdmv-media://file/${encodeURIComponent(src)}` : src);
 
 export const IMAGE_SECONDS = 5;

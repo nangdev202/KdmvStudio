@@ -1,4 +1,4 @@
-import type { VideoEffectConfig, EffectCategory, EffectPreset, TimelineClipState } from '../types/editor';
+import type { ClipEffectInstance, EffectCategory, EffectPreset, TimelineClipState } from '../types/editor';
 
 const preset = (id: string, name: string, category: EffectCategory, more: Partial<EffectPreset> = {}): EffectPreset =>
   ({ id, name, category, intensity: 50, speed: 1, animated: false, ...more });
@@ -20,11 +20,11 @@ export const EFFECT_PRESETS: EffectPreset[] = [
 ];
 export const presetById = (id: string) => EFFECT_PRESETS.find(p => p.id === id);
 
-export const newEffect = (p: EffectPreset, id: string = crypto.randomUUID()): VideoEffectConfig =>
+export const newEffect = (p: EffectPreset, id: string = crypto.randomUUID()): ClipEffectInstance =>
   ({ id, presetId: p.id, enabled: true, intensity: p.intensity, speed: p.speed, color: p.color });
 
 /** A clip's effects. Projects saved earlier held a single `effect` name. */
-export function effectsOf(clip: TimelineClipState): VideoEffectConfig[] {
+export function effectsOf(clip: TimelineClipState): ClipEffectInstance[] {
   if (clip.effects) return clip.effects;
   const old = clip.effect && presetById(clip.effect);
   return old ? [newEffect(old, `${clip.id}-effect`)] : [];
@@ -35,19 +35,40 @@ export interface PreviewEffectStyle { x: number; y: number; scale: number; filte
 
 /** Several effect clips at once: offsets add, scales multiply, filters and overlays stack in order. */
 export function mergePreviewStyles(styles: PreviewEffectStyle[]): PreviewEffectStyle {
-  return styles.reduce((all, s) => ({ x: all.x + s.x, y: all.y + s.y, scale: all.scale * s.scale, filter: `${all.filter} ${s.filter}`.trim(), overlays: [...all.overlays, ...s.overlays] }),
-    { x: 0, y: 0, scale: 1, filter: '', overlays: [] as PreviewOverlay[] });
+  return styles.reduce(
+    (all, s) => ({
+      x: all.x + s.x,
+      y: all.y + s.y,
+      scale: all.scale * s.scale,
+      filter: `${all.filter} ${s.filter}`.trim(),
+      overlays: [...all.overlays, ...s.overlays],
+    }),
+    { x: 0, y: 0, scale: 1, filter: '', overlays: [] as PreviewOverlay[] }
+  );
 }
 
 /** The effect clips that are showing at `time`, merged. A hidden or muted track is left out. */
-export function sampleEffectTracks(clips: TimelineClipState[], tracks: { id: string; muted?: boolean; hidden?: boolean }[], time: number): PreviewEffectStyle | undefined {
-  const active = clips.filter(c => c.type === 'effect' && time >= c.startTime && time < c.startTime + c.duration && !tracks.some(t => t.id === c.trackId && (t.muted || t.hidden)))
+export function sampleEffectTracks(
+  clips: TimelineClipState[],
+  tracks: { id: string; muted?: boolean; hidden?: boolean }[],
+  time: number
+): PreviewEffectStyle | undefined {
+  const active = clips
+    .filter(
+      (c) =>
+        c.type === 'effect' &&
+        time >= c.startTime &&
+        time < c.startTime + c.duration &&
+        !tracks.some((t) => t.id === c.trackId && (t.muted || t.hidden))
+    )
     .sort((a, b) => a.startTime - b.startTime);
-  return active.length ? mergePreviewStyles(active.map(c => buildPreviewEffectStyle(effectsOf(c), time - c.startTime))) : undefined;
+  return active.length
+    ? mergePreviewStyles(active.map((c) => buildPreviewEffectStyle(effectsOf(c), time - c.startTime)))
+    : undefined;
 }
 
 /** How the preview draws effects `time` seconds into a clip. Offsets are in 1080p pixels. The export uses the same timing. */
-export function buildPreviewEffectStyle(effects: VideoEffectConfig[], time: number): PreviewEffectStyle {
+export function buildPreviewEffectStyle(effects: ClipEffectInstance[], time: number): PreviewEffectStyle {
   const out: PreviewEffectStyle = { x: 0, y: 0, scale: 1, filter: '', overlays: [] };
   const filters: string[] = [];
   const split = (px: number) => `drop-shadow(${px / 10.8}cqmin 0 0 #ff004488) drop-shadow(${-px / 10.8}cqmin 0 0 #00ccff88)`;

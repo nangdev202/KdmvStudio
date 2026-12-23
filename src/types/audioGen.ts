@@ -1,0 +1,127 @@
+import type { AudioRole } from '../utils/audioRoleBadge';
+import type { CaptionWord } from './editor';
+
+export type AudioGenMode = 'tts' | 'subtitles' | 'music' | 'sfx';
+
+export type TtsLanguage = 'km' | 'en' | 'th' | 'vi' | 'zh' | 'ja' | 'ko' | 'fr';
+
+export interface TtsVoiceOption {
+  id: string;
+  label: string;
+  language: TtsLanguage;
+  gender: 'male' | 'female';
+}
+
+export const TTS_VOICES: TtsVoiceOption[] = [
+  { id: 'km-KH-PisethNeural', label: 'Piseth (Khmer Male)', language: 'km', gender: 'male' },
+  { id: 'km-KH-SreymomNeural', label: 'Sreymom (Khmer Female)', language: 'km', gender: 'female' },
+  { id: 'en-US-JennyNeural', label: 'Jenny (US Female)', language: 'en', gender: 'female' },
+  { id: 'en-US-GuyNeural', label: 'Guy (US Male)', language: 'en', gender: 'male' },
+  { id: 'en-US-AriaNeural', label: 'Aria (US Expressive)', language: 'en', gender: 'female' },
+  { id: 'en-US-AndrewNeural', label: 'Andrew (US Warm)', language: 'en', gender: 'male' },
+  { id: 'en-GB-SoniaNeural', label: 'Sonia (UK Female)', language: 'en', gender: 'female' },
+  { id: 'en-GB-RyanNeural', label: 'Ryan (UK Male)', language: 'en', gender: 'male' },
+  { id: 'th-TH-PremwadeeNeural', label: 'Premwadee (Thai Female)', language: 'th', gender: 'female' },
+  { id: 'th-TH-NiwatNeural', label: 'Niwat (Thai Male)', language: 'th', gender: 'male' },
+  { id: 'vi-VN-HoaiMyNeural', label: 'HoaiMy (Vietnamese Female)', language: 'vi', gender: 'female' },
+  { id: 'vi-VN-NamMinhNeural', label: 'NamMinh (Vietnamese Male)', language: 'vi', gender: 'male' },
+  { id: 'zh-CN-XiaoxiaoNeural', label: 'Xiaoxiao (Chinese Female)', language: 'zh', gender: 'female' },
+  { id: 'zh-CN-YunxiNeural', label: 'Yunxi (Chinese Male)', language: 'zh', gender: 'male' },
+  { id: 'ja-JP-NanamiNeural', label: 'Nanami (Japanese Female)', language: 'ja', gender: 'female' },
+  { id: 'ja-JP-KeitaNeural', label: 'Keita (Japanese Male)', language: 'ja', gender: 'male' },
+  { id: 'ko-KR-SunHiNeural', label: 'SunHi (Korean Female)', language: 'ko', gender: 'female' },
+  { id: 'ko-KR-InJoonNeural', label: 'InJoon (Korean Male)', language: 'ko', gender: 'male' },
+  { id: 'fr-FR-DeniseNeural', label: 'Denise (French Female)', language: 'fr', gender: 'female' },
+  { id: 'fr-FR-HenriNeural', label: 'Henri (French Male)', language: 'fr', gender: 'male' },
+];
+
+export const TTS_LANGUAGE_LABELS: Record<TtsLanguage, string> = {
+  km: 'Khmer (ខ្មែរ)',
+  en: 'English',
+  th: 'Thai (ไทย)',
+  vi: 'Vietnamese (Tiếng Việt)',
+  zh: 'Chinese (中文)',
+  ja: 'Japanese (日本語)',
+  ko: 'Korean (한국어)',
+  fr: 'French (Français)',
+};
+
+export interface TtsGenRequest {
+  mode: 'tts';
+  text: string;
+  language: TtsLanguage;
+  voiceId: string;
+  speed: number; // 0.5..2.0
+  pitchSemitones: number; // -12..+12
+  autoInsertCaptions?: boolean;
+}
+
+export interface MusicOrSfxGenRequest {
+  mode: 'music' | 'sfx';
+  prompt: string;
+  durationSec: number; // 3..60
+  mood?: 'calm' | 'upbeat' | 'cinematic' | 'classroom';
+  role: Extract<AudioRole, 'music' | 'sfx'>;
+}
+
+export type AudioGenRequest = TtsGenRequest | MusicOrSfxGenRequest;
+
+export interface AudioGenResult {
+  ok: boolean;
+  filePath?: string;
+  durationSec?: number;
+  words?: CaptionWord[];
+  role: AudioRole;
+  suggestedName: string;
+  error?: string;
+}
+
+export type SubtitleAudioSyncMode = 'match-timestamps' | 'retime-subtitles';
+
+export interface SubtitleTtsItem {
+  clipId: string;
+  text: string;
+  voiceId: string;
+  language: TtsLanguage;
+  speed: number;
+  pitchSemitones: number;
+}
+
+export interface SubtitleTtsBatchRequest {
+  items: SubtitleTtsItem[];
+}
+
+export interface SubtitleTtsItemResult {
+  clipId: string;
+  ok: boolean;
+  filePath?: string;
+  durationSec?: number;
+  words?: CaptionWord[];
+  error?: string;
+}
+
+export interface SubtitleTtsBatchResult {
+  ok: boolean;
+  items: SubtitleTtsItemResult[];
+  error?: string;
+}
+
+export interface SubtitleTtsProgress {
+  completed: number;
+  total: number;
+  clipId: string;
+}
+
+export interface TranslateSubtitlesRequest {
+  items: Array<{ id: string; text: string }>;
+  sourceLang: string; // 'auto', 'km', 'en', etc.
+  targetLang: string; // 'en', 'km', 'th', etc.
+  geminiApiKey?: string;
+  geminiModel?: string;
+}
+
+export interface TranslateSubtitlesResult {
+  ok: boolean;
+  items: Array<{ id: string; translated: string }>;
+  error?: string;
+}

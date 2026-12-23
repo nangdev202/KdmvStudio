@@ -38,12 +38,18 @@ export function applyCaptionPresetToClip(
     ...clip,
     transform: {
       ...clip.transform,
-      y: preset.yOffsetPx ?? clip.transform.y,
+      // transform.y counts from the middle of a 1080 frame; the offset counts up from the caption line near the bottom
+      y: preset.yOffsetPx === undefined ? clip.transform.y : 432 + preset.yOffsetPx,
     },
     textStyle: {
       ...currentText,
       ...preset.style,
       content: currentText.content,
+      backgroundPill: Boolean(preset.style.backgroundColor),
+      dropShadow: !preset.style.backgroundColor,
+      // the preview and the export read `stroke`; a second language keeps its color
+      stroke: preset.style.strokeWidth ?? clip.textStyle?.stroke ?? currentText.strokeWidth,
+      secondaryColor: clip.textStyle?.secondaryColor,
     } as any,
   } as TimelineClipState;
 }

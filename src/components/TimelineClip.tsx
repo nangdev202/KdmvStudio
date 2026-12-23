@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { useTimelineStore } from '../store/useTimelineStore';
 import { useEditorStore } from '../store/editorStore';
 import { useMediaStore } from '../store/useMediaStore';
@@ -9,13 +9,12 @@ import { Waveform } from './Waveform';
 import { getAudioRoleBadgeMeta } from '../utils/audioRoleBadge';
 import { ClipContextMenu } from './timeline/ClipContextMenu';
 
-/** How much source the clip has to trim back into. */
 function sourceLength(clip: TimelineClipState) {
   if (clip.type === 'text' || clip.type === 'effect' || mediaKind(clip.src) === 'image') return Infinity;
   return useMediaStore.getState().items.find(i => i.path === clip.src)?.duration ?? Math.max(clip.outPoint, clip.inPoint + clip.duration * speedOf(clip));
 }
 
-export function TimelineClip({ clip }: { clip: TimelineClipState }) {
+export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSubtitle }: { clip: TimelineClipState; onVoiceoverFromSubtitle?: () => void }) {
   const zoom = useTimelineStore(s => s.zoom);
   const selected = useTimelineStore(s => s.selectedClipId === clip.id);
   const locked = useTimelineStore(s => !!s.tracks.find(t => t.id === clip.trackId)?.locked);
@@ -23,7 +22,7 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
   const showRole = !!track && (clip.type === 'audio' || (clip.type === 'video' && mediaKind(clip.src) !== 'image'));
   const roleMeta = showRole && track ? getAudioRoleBadgeMeta(track, clip) : null;
   const [trimming, setTrimming] = useState(false);
-  const [menu, setMenu] = useState<{x:number;y:number}|null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const grab = useRef(0);
   const select = () => { useTimelineStore.getState().selectClip(clip.id); useEditorStore.getState().selectClip(clip.id); };
 
@@ -59,14 +58,15 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
   return <div className={`clip ${selected ? 'selected' : ''} ${trimming ? 'trimming' : ''}`} draggable={!trimming && !locked}
     style={{ left: clip.startTime * zoom, width: clip.duration * zoom, background: clip.color }} onClick={select}
     onDragStart={e => { grab.current = e.clientX - e.currentTarget.getBoundingClientRect().left; }}
-    onContextMenu={e => { if (!roleMeta) return; e.preventDefault(); e.stopPropagation(); setMenu({x:e.clientX,y:e.clientY}); }}
+    onContextMenu={e => { if (!track) return; e.preventDefault(); e.stopPropagation(); select(); setMenu({ x: e.clientX, y: e.clientY }); }}
     onDragEnd={e => {
       const box = e.currentTarget.parentElement?.getBoundingClientRect();
       if (box && e.clientX) useTimelineStore.getState().moveClip(clip.id, Math.max(0, (e.clientX - grab.current - box.left) / zoom));
     }}>
-    {roleMeta && <span title={`${roleMeta.label}: ${clip.name}`} style={{ opacity:track?.muted?.5:1, position:'absolute', top:3, left:4, height:19, padding:'0 5px', display:'inline-flex', alignItems:'center', border:`1px solid ${roleMeta.borderHex}`, background:roleMeta.bgHex, color:roleMeta.textHex, borderRadius:4, fontSize:10, lineHeight:'18px', whiteSpace:'nowrap', pointerEvents:'none', zIndex:2 }}>{clip.duration * zoom < 76 ? roleMeta.shortLabel : roleMeta.label}</span>}
+    {roleMeta && <span title={`${roleMeta.label}: ${clip.name}`} style={{ opacity: track?.muted ? .5 : 1, position: 'absolute', top: 3, left: 4, height: 19, padding: '0 5px', display: 'inline-flex', alignItems: 'center', border: `1px solid ${roleMeta.borderHex}`, background: roleMeta.bgHex, color: roleMeta.textHex, borderRadius: 4, fontSize: 10, lineHeight: '18px', whiteSpace: 'nowrap', pointerEvents: 'none', zIndex: 2 }}>{clip.duration * zoom < 76 ? roleMeta.shortLabel : roleMeta.label}</span>}
+    {clip.groupId && <span className="clip-link-badge" title="Linked group">⛓</span>}
     <b style={{ marginTop: roleMeta ? 20 : undefined }}>{clip.name}</b>
-    <small>{clip.type === 'audio' ? '♪ waveform' : clip.type === 'text' ? 'Aa title card' : clip.type === 'effect' ? '✦ effect' : `${clip.duration.toFixed(1)}s`}</small>
+    <small>{clip.type === 'audio' ? '♪ waveform' : clip.type === 'text' ? 'Aa subtitle' : clip.type === 'effect' ? '✦ effect' : `${clip.duration.toFixed(1)}s`}</small>
     {selected && <div className="clip-keyframes">{(clip.transform.keyframes ?? []).map(k =>
       <i key={k.id} title={`${k.property} ${k.time.toFixed(2)}s`} style={{ left: `${(k.time / clip.duration) * 100}%` }}
         onClick={e => { e.stopPropagation(); useTimelineStore.getState().setCurrentTime(clip.startTime + k.time); }}
@@ -78,6 +78,6 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
     {!locked && <><span className="trim-handle start" title="Trim start" onPointerDown={e => startTrim(e, 'start')} />
       <span className="trim-handle end" title="Trim end" onPointerDown={e => startTrim(e, 'end')} />
       {trimming && <span className="trim-readout">{clip.duration.toFixed(1)}s</span>}</>}
-    {menu && track && <ClipContextMenu clip={clip} track={track} x={menu.x} y={menu.y} onClose={()=>setMenu(null)} />}
+    {menu && track && <ClipContextMenu clip={clip} track={track} x={menu.x} y={menu.y} onClose={() => setMenu(null)} onVoiceoverFromSubtitle={onVoiceoverFromSubtitle} />}
   </div>;
-}
+});
