@@ -7,6 +7,8 @@ import type { TimelineClipState, TrackKind, ClipKeyframe, KeyframeProperty } fro
 export interface TimelineTrack { id: string; type: TrackKind; name: string; muted?: boolean; hidden?: boolean; locked?: boolean; }
 import { evaluateKeyframes } from '../types/timeline';
 import { effectsOf, newEffect } from '../utils/effects';
+import { toPreset } from '../utils/effectPresets';
+import type { CustomEffectPreset } from '../types/projectFile';
 import type { VideoEffectConfig, EffectPreset } from '../types/editor';
 import { neighbours, speedOf, trimClip as trimmed, type Edge } from '../utils/trim';
 import { shiftClip, shiftClips } from '../utils/captionEdit';
@@ -26,7 +28,8 @@ interface TimelineStore extends Snapshot {
   evaluateClip: (id: string, time: number) => Partial<Record<KeyframeProperty, number>>;
   previewTrim:(original:TimelineClipState,edge:Edge,time:number,sourceLength:number)=>void; commitTrim:(original:TimelineClipState,before:Snapshot)=>void; removeTransition:(transition:TransitionMeta)=>void; splitClipAtPlayhead: () => void;
   addCaptions:(captions:TimelineClipState[],from:number,to:number)=>void; editClips:(change:(clips:TimelineClipState[])=>TimelineClipState[])=>void; previewShift:(base:Snapshot,ids:ReadonlySet<string>,offset:number)=>void; commitPreview:(base:Snapshot)=>void; previewProperties:(id:string,patch:Partial<TimelineClipState>)=>void;
-  addClipEffect:(clipId:string,preset:EffectPreset)=>void; addEffectClip:(preset:EffectPreset,startTime:number)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
+  addClipEffect:(clipId:string,preset:EffectPreset|CustomEffectPreset)=>void; addEffectClip:(preset:EffectPreset|CustomEffectPreset,startTime:number)=>void;
+  customEffectPresets:CustomEffectPreset[]; saveEffectPreset:(clipId:string,name:string)=>void; renameEffectPreset:(presetId:string,name:string)=>void; deleteEffectPreset:(presetId:string)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
   clipboard: TimelineClipState|null; copySelected:()=>void; paste:()=>void; duplicateSelected:()=>void; freezeFrame:(seconds?:number)=>void;
   setTransformValue:(id:string,prop:TransformKeyframeProperty,value:number)=>void; deleteSelected: () => void;
   undo: () => void; redo: () => void; canUndo: () => boolean; canRedo: () => boolean;
@@ -54,6 +57,9 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
   const commit = (change: (s: Snapshot) => Snapshot) => set(s => ({...change(s), past:[...s.past, snapshot(s)].slice(-50), future:[]}));
   // a locked track refuses edits
   const locked = (id?: string | null) => { const clip = get().clips.find(c => c.id === id); return !!clip && !!get().tracks.find(t => t.id === clip.trackId)?.locked; };
+  // a built-in preset is one effect; a saved one is a stack of them
+  const effectsFrom = (preset: EffectPreset | CustomEffectPreset): VideoEffectConfig[] =>
+    'effects' in preset ? preset.effects.map(e => ({ ...e, id: crypto.randomUUID() })) : [newEffect(preset)];
   // writes the effect list, replacing the single `effect` of older projects
   const withEffects = (clips: TimelineClipState[], id: string, change: (effects: VideoEffectConfig[]) => VideoEffectConfig[]) =>
     clips.map(c => (c.id === id ? { ...c, effect: undefined, effects: change(effectsOf(c)) } : c));
@@ -92,12 +98,17 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
     previewShift: (base,ids,offset) => set({clips:shiftClips(base.clips,ids,offset)}),
     commitPreview: base => set(s => s.clips.length===base.clips.length&&s.clips.every((c,i)=>c===base.clips[i]) ? {} : {past:[...s.past,snapshot(base)].slice(-50),future:[]}),
     previewProperties: (id,patch) => set(s=>({clips:s.clips.map(c=>c.id===id?{...c,...patch}:c)})),
-    addClipEffect: (clipId,preset) => { const clip=get().clips.find(c=>c.id===clipId); if(!clip||locked(clipId)||clip.type==='audio'||clip.type==='text')return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>[...effects,newEffect(preset)])})); },
+    addClipEffect: (clipId,preset) => { const clip=get().clips.find(c=>c.id===clipId); if(!clip||locked(clipId)||clip.type==='audio'||clip.type==='text')return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>[...effects,...effectsFrom(preset)])})); },
     addEffectClip: (preset,startTime) => { if(get().tracks.find(t=>t.type==='effect')?.locked)return; const id=crypto.randomUUID(), duration=3;
       commit(s=>{const track=s.tracks.find(t=>t.type==='effect')??{id:'effect-1',type:'effect' as const,name:'Effect'};
         const start=freeStart(s.clips,track.id,Math.max(0,startTime),duration);
-        return {tracks:s.tracks.includes(track)?s.tracks:[...s.tracks,track],clips:[...s.clips,{id,trackId:track.id,type:'effect',src:'',name:preset.name,startTime:start,duration,inPoint:0,outPoint:duration,transform:{x:0,y:0,scale:1,rotation:0,opacity:1},effects:[newEffect(preset)],color:'#6B3FA0'}]};});
+        return {tracks:s.tracks.includes(track)?s.tracks:[...s.tracks,track],clips:[...s.clips,{id,trackId:track.id,type:'effect',src:'',name:preset.name,startTime:start,duration,inPoint:0,outPoint:duration,transform:{x:0,y:0,scale:1,rotation:0,opacity:1},effects:effectsFrom(preset),color:'#6B3FA0'}]};});
       set({selectedClipId:id}); },
+    customEffectPresets: [],
+    // presets are saved with the project but are not timeline edits, so Undo leaves them alone
+    saveEffectPreset: (clipId,name) => { const clip=get().clips.find(c=>c.id===clipId); const effects=clip?effectsOf(clip):[]; if(!name.trim()||!effects.length)return; set(s=>({customEffectPresets:[...s.customEffectPresets,toPreset(name,effects)]})); },
+    renameEffectPreset: (presetId,name) => { if(name.trim())set(s=>({customEffectPresets:s.customEffectPresets.map(p=>p.id===presetId?{...p,name:name.trim()}:p)})); },
+    deleteEffectPreset: presetId => set(s=>({customEffectPresets:s.customEffectPresets.filter(p=>p.id!==presetId)})),
     previewClipEffect: (clipId,effectId,patch) => locked(clipId) ? undefined : set(s=>({clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})),
     updateClipEffect: (clipId,effectId,patch) => { if(locked(clipId))return; const effect=effectsOf(get().clips.find(c=>c.id===clipId)!).find(e=>e.id===effectId); if(!effect||Object.entries(patch).every(([k,v])=>effect[k as keyof VideoEffectConfig]===v))return; commit(s=>({...s,clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})); },
     toggleClipEffect: (clipId,effectId) => { if (locked(clipId) || !effectsOf(get().clips.find(c=>c.id===clipId)!).some(e=>e.id===effectId)) return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>effects.map(e=>e.id===effectId?{...e,enabled:!e.enabled}:e))})); },

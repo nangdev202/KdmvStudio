@@ -1,13 +1,17 @@
 import { useState } from 'react';
+import { Pencil, Trash2 } from 'lucide-react';
+import { Modal } from '../ui/Modal';
+import { PresetNameModal } from '../PresetNameModal';
 import { Tabs } from '../ui/Tabs';
 import { Button } from '../ui/Button';
 import { FilterPanel } from '../FilterPanel';
 import { useTimelineStore } from '../../store/useTimelineStore';
 import { EFFECT_PRESETS, effectsOf } from '../../utils/effects';
 import type { EffectCategory, EffectPreset } from '../../types/editor';
+import type { CustomEffectPreset } from '../../types/projectFile';
 
-type Category = 'All' | 'Trending' | EffectCategory;
-const categories: Category[] = ['All', 'Trending', 'Camera', 'Retro', 'Glow', 'Distortion'];
+type Category = 'All' | 'Trending' | EffectCategory | 'Custom';
+const categories: Category[] = ['All', 'Trending', 'Camera', 'Retro', 'Glow', 'Distortion', 'Custom'];
 
 export function EffectsTab() {
   const [category, setCategory] = useState<Category>('All');
@@ -19,7 +23,12 @@ export function EffectsTab() {
   const shown = EFFECT_PRESETS.filter(p => category === 'All' || (category === 'Trending' ? p.trending : p.category === category));
 
   const lockedTrack = useTimelineStore(s => s.tracks.find(t => (target ? t.id === target.trackId : t.type === 'effect') && t.locked)?.name);
-  const add = (preset: EffectPreset) => {
+  const custom = useTimelineStore(s => s.customEffectPresets);
+  const mine = category === 'All' || category === 'Custom' ? custom : [];
+  const [renaming, setRenaming] = useState<CustomEffectPreset>();
+  const [deleting, setDeleting] = useState<CustomEffectPreset>();
+
+  const add = (preset: EffectPreset | CustomEffectPreset) => {
     const { addClipEffect, addEffectClip, playheadTime } = useTimelineStore.getState();
     if (target) addClipEffect(target.id, preset);
     else addEffectClip(preset, playheadTime);
@@ -31,7 +40,27 @@ export function EffectsTab() {
     <div className="effect-grid">{shown.map(p => <Button key={p.id} className={`effect-card ${applied.has(p.id) ? 'active' : ''}`} draggable
       onDragStart={e => e.dataTransfer.setData('effect', p.id)} onClick={() => add(p)}>
       <span className={`effect-thumb fx-thumb-${p.id}`} />{p.name}
-    </Button>)}</div>
+    </Button>)}
+    {mine.map(p => <div className="custom-card" key={p.id}>
+      <Button className="effect-card" draggable title={p.name} onDragStart={e => e.dataTransfer.setData('effect', p.id)} onClick={() => add(p)}>
+        <span className={`effect-thumb fx-thumb-${p.effects[0].presetId}`} /><span className="preset-name">{p.name}</span>
+      </Button>
+      <div className="custom-actions">
+        <Button variant="icon" aria-label={`Rename ${p.name}`} title="Rename" onClick={() => setRenaming(p)}><Pencil size={13} /></Button>
+        <Button variant="icon" aria-label={`Delete ${p.name}`} title="Delete" onClick={() => setDeleting(p)}><Trash2 size={13} /></Button>
+      </div>
+    </div>)}</div>
+    {category === 'Custom' && !custom.length && <p className="muted">No saved presets. Add effects to a clip, then choose Save as Preset in the Properties panel.</p>}
+    {renaming && <PresetNameModal title="Rename preset" initial={renaming.name} onClose={() => setRenaming(undefined)} onSave={name => useTimelineStore.getState().renameEffectPreset(renaming.id, name)} />}
+    {deleting && <Modal title="Delete preset" onClose={() => setDeleting(undefined)}>
+      <div className="preset-form">
+        <p className="muted">Delete “{deleting.name}”? Undo cannot bring it back. Clips that already use it keep their effects.</p>
+        <div className="modal-actions">
+          <Button variant="primary" onClick={() => { useTimelineStore.getState().deleteEffectPreset(deleting.id); setDeleting(undefined); }}>Delete</Button>
+          <Button onClick={() => setDeleting(undefined)}>Cancel</Button>
+        </div>
+      </div>
+    </Modal>}
     {target && <FilterPanel clipId={target.id} />}
   </div>;
 }

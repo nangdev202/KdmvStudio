@@ -1,4 +1,5 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
+import { PresetNameModal } from '../PresetNameModal';
 import { Trash2 } from 'lucide-react';
 import { PanelSection } from '../ui/PanelSection';
 import { SliderInput } from '../ui/SliderInput';
@@ -22,6 +23,7 @@ export function EffectsSection({ clipId }: { clipId: string }) {
     before.current = null;
   };
   const effects = effectsOf(clip);
+  const [naming, setNaming] = useState(false);
   const locked = useTimelineStore(s => !!s.tracks.find(t => t.id === clip.trackId)?.locked);
 
   return <>
@@ -44,7 +46,9 @@ export function EffectsSection({ clipId }: { clipId: string }) {
         </div>;
       })}
       </fieldset>
+      {effects.length > 0 && <Button onClick={() => setNaming(true)}>Save as Preset</Button>}
     </PanelSection>
+    {naming && <PresetNameModal title="Save as preset" onClose={() => setNaming(false)} onSave={name => useTimelineStore.getState().saveEffectPreset(clipId, name)} />}
     {clip.type !== 'effect' && <PanelSection title="Motion & blur">
       <div className="preset-row"><Button onClick={() => zoomMotion(clipId, 'in')}>Slow zoom in</Button><Button onClick={() => zoomMotion(clipId, 'out')}>Slow zoom out</Button></div>
       <SliderInput label="Blur" value={clip.blur ?? 0} max={100} onCommit={commit} onChange={blur => scrub(() => previewProperties(clipId, { blur }))} />

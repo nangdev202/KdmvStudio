@@ -6,15 +6,17 @@ import { fileName, isLocalPath, mediaKind } from '../utils/media';
 import { useTimelineStore, type TimelineTrack } from './useTimelineStore';
 import { useMediaStore, type MediaItem } from './useMediaStore';
 import { useEditorStore } from './editorStore';
+import { readPresets } from '../utils/effectPresets';
+import type { CustomEffectPreset } from '../types/projectFile';
 
 export interface RecentProject { path: string; name: string; openedAt: string; }
-interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; }
+interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; customEffectPresets?: CustomEffectPreset[]; }
 
 const nameOf = (path: string) => fileName(path).replace(/\.capproj$/i, '');
 const defaultTracks = useTimelineStore.getState().tracks;
 const current = () => {
-  const { tracks, clips, beatMarkers } = useTimelineStore.getState();
-  return { tracks, clips, beatMarkers, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio };
+  const { tracks, clips, beatMarkers, customEffectPresets } = useTimelineStore.getState();
+  return { tracks, clips, beatMarkers, customEffectPresets, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio };
 };
 let saved: ReturnType<typeof current> | null = current();
 
@@ -30,7 +32,7 @@ function apply(project: SavedProject) {
   const tracks = project.tracks?.length ? project.tracks : defaultTracks;
   useTimelineStore.setState({
     // projects saved before the effect track get one
-    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [],
+    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [], customEffectPresets: readPresets(project.customEffectPresets),
     past: [], future: [], selectedClipId: null, currentTime: 0, playheadTime: 0,
   });
   // Projects saved without a media list still get their files back from the clips.
@@ -80,7 +82,8 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
       try {
         const result = path ? await window.kdmv.openProjectPath(path) : await window.kdmv.openProject();
         if (!result.ok || !result.file || !result.filePath) return;
-        apply(result.file.project);
+        // a file keeps the presets beside the project
+        apply({ ...result.file.project, customEffectPresets: result.file.customEffectPresets });
         remember(result.filePath);
         const missing = result.missingMedia ?? [];
         set({ title: nameOf(result.filePath), filePath: result.filePath, notice: missing.length ? `Missing files: ${missing.map(m => m.fileName).join(', ')}` : '' });
