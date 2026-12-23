@@ -32,7 +32,7 @@ interface TimelineStore extends Snapshot {
   customEffectPresets:CustomEffectPreset[]; saveEffectPreset:(clipId:string,name:string)=>void; renameEffectPreset:(presetId:string,name:string)=>void; deleteEffectPreset:(presetId:string)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
   customCaptionPresets: CustomCaptionPreset[]; saveCustomCaptionPreset:(name:string,sourceClipId:string)=>void; renameCustomCaptionPreset:(id:string,name:string)=>void; deleteCustomCaptionPreset:(id:string)=>void; applyCustomCaptionPreset:(id:string,target:'selected'|'all-subtitles')=>void;
   clipboard: TimelineClipState|null; copySelected:()=>void; paste:()=>void; duplicateSelected:()=>void; freezeFrame:(seconds?:number)=>void;
-  setTransformValue:(id:string,prop:TransformKeyframeProperty,value:number)=>void; deleteSelected: () => void; hydrateCustomCaptionPresets:(presets?:CustomCaptionPreset[])=>void;
+  setTransformValue:(id:string,prop:TransformKeyframeProperty,value:number)=>void; deleteSelected: () => void; rippleDeleteSelected:()=>void; closeTrackGaps:(trackId:string)=>void; hydrateCustomCaptionPresets:(presets?:CustomCaptionPreset[])=>void;
   undo: () => void; redo: () => void; canUndo: () => boolean; canRedo: () => boolean;
 }
 const initialTracks: TimelineTrack[] = [{id:'video-1',type:'video',name:'Video'},{id:'overlay-1',type:'overlay',name:'Overlay'},{id:'audio-1',type:'audio',name:'Audio'},{id:'text-1',type:'text',name:'Text'},{id:'effect-1',type:'effect',name:'Effect'}];
@@ -145,6 +145,8 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
       const others=all.filter(k=>!(k.property===prop&&Math.abs(k.time-time)<.04));
       return {...c,transform:{...c.transform,keyframes:[...others,{id:crypto.randomUUID(),property:prop,time,value}]}}; })})),
     deleteSelected: () => { const id=get().selectedClipId; if(locked(id))return; if(id)commit(s=>({...s,clips:s.clips.filter(c=>c.id!==id)})); set({selectedClipId:null}); },
+    rippleDeleteSelected: () => { const id=get().selectedClipId, clip=get().clips.find(c=>c.id===id); if(!clip||locked(id))return; commit(s=>({...s,clips:s.clips.filter(c=>c.id!==id).map(c=>c.trackId===clip.trackId&&c.startTime>=clip.startTime+clip.duration-.001?{...c,startTime:c.startTime-clip.duration}:c)})); set({selectedClipId:null}); },
+    closeTrackGaps: trackId => { if(get().tracks.find(t=>t.id===trackId)?.locked)return; commit(s=>{let cursor=0;const ids=s.clips.filter(c=>c.trackId===trackId).sort((a,b)=>a.startTime-b.startTime).map(c=>{const next={...c,startTime:Math.max(cursor,c.startTime)};cursor=next.startTime+next.duration;return next;});return {...s,clips:s.clips.map(c=>c.trackId===trackId?ids.find(x=>x.id===c.id)!:c)};}); },
     undo: () => set(s => { const previous=s.past.at(-1); return previous?{...previous,past:s.past.slice(0,-1),future:[snapshot(s),...s.future]}:s; }),
     redo: () => set(s => { const next=s.future[0]; return next?{...next,past:[...s.past,snapshot(s)],future:s.future.slice(1)}:s; }),
     canUndo: () => get().past.length>0, canRedo: () => get().future.length>0,
