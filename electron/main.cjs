@@ -47,7 +47,8 @@ ipcMain.handle('export:startFfmpegExport',async(event,payload)=>{
 });
 ipcMain.handle('export:cancel',event=>{exportJobs.get(event.sender.id)?.cancel();return {ok:true}});
 ipcMain.handle('export:open-folder',(_e,filePath)=>{shell.showItemInFolder(filePath);return {ok:true}});
-const projectIo=require('./projectIo.cjs'); const captionsIo=require('./captionsIo.cjs');
+const projectIo=require('./projectIo.cjs'); const captionsIo=require('./captionsIo.cjs'); const { transcribeKhmerKeepMix } = require('./khmerTranscribe.ts');
+ipcMain.handle('captions:transcribe-khmer', async (event, req) => transcribeKhmerKeepMix(req, { workerScriptPath: path.join(__dirname, '..', 'scripts', 'khmer_asr.py'), tempRootDir: path.join(app.getPath('temp'), 'kdmv-caption-jobs'), onProgress: (stage, percent) => event.sender.send('captions:transcribe-progress', { stage, percent }) }));
 ipcMain.handle('captions:export',(_e,payload)=>captionsIo.save(BrowserWindow.fromWebContents(_e.sender),payload));
 ipcMain.handle('project:save',(_e,{project,filePath})=>projectIo.save(BrowserWindow.fromWebContents(_e.sender),project,filePath));ipcMain.handle('project:save-as',(_e,{project})=>projectIo.save(BrowserWindow.fromWebContents(_e.sender),project));ipcMain.handle('project:open',_e=>projectIo.open(BrowserWindow.fromWebContents(_e.sender)));ipcMain.handle('project:relink-pick',_e=>projectIo.relink(BrowserWindow.fromWebContents(_e.sender)));
 const { ensureProxy, abortAll } = require('./proxyManager.cjs');

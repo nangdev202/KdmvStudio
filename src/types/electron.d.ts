@@ -21,4 +21,6 @@ declare global { interface Window { kdmv?: {
   openExportFolder(filePath:string):Promise<{ok:boolean}>;
   onExportProgress(callback: (progress:{percent:number})=>void): ()=>void;
   onExportComplete(callback: (result:{ok:boolean;output?:string;error?:string;canceled?:boolean;skipped?:string[]})=>void): ()=>void;
+  transcribeKhmerKeepMix(payload: import('./captionsPipeline').TranscribeKeepMixRequest): Promise<import('./captionsPipeline').TranscribeKeepMixResponse>;
+  onKhmerTranscribeProgress(callback:(progress:{stage:'extract'|'separate'|'transcribe';percent:number})=>void):()=>void;
 } } }
