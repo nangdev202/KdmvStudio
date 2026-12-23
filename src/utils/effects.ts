@@ -53,7 +53,7 @@ export function buildPreviewEffectStyle(effects: VideoEffectConfig[], time: numb
   const split = (px: number) => `drop-shadow(${px / 10.8}cqmin 0 0 #ff004488) drop-shadow(${-px / 10.8}cqmin 0 0 #00ccff88)`;
   for (const e of effects) {
     if (!e.enabled) continue;
-    const i = e.intensity / 100;
+    const i = Math.max(0, Math.min(1, Number.isFinite(e.intensity) ? e.intensity / 100 : 0));
     const t = time * e.speed;
     switch (e.presetId) {
       case 'shake': out.x += 24 * i * Math.sin(t * 37); out.y += 18 * i * Math.cos(t * 29); break;

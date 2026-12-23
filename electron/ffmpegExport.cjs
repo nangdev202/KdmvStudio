@@ -68,9 +68,11 @@ function effectsOf(clip) {
  */
 function buildFfmpegEffectFilters(effects, { time = 't', k = 1, id = 'fx' } = {}) {
   const filters = [];
+  const zoom = [];
   const x = [];
   const y = [];
   effects.forEach((e, n) => {
+    if (e.enabled === false) return;
     const i = Math.max(0, Math.min(1, e.intensity / 100));
     const t = `(${time})*${num(e.speed || 1)}`;
     const label = `${id}_${n}`;
@@ -87,8 +89,8 @@ function buildFfmpegEffectFilters(effects, { time = 't', k = 1, id = 'fx' } = {}
         y.push(`${num(18 * i * k)}*cos(${t}*29)`);
         break;
       case 'zoom-pulse': {
-        const zoom = `(1+${num(0.2 * i)}*(0.5-0.5*cos(${t}*2*PI)))`;
-        filters.push(`scale=w='iw*${zoom}':h='ih*${zoom}':eval=frame`);
+        const grow = `(1+${num(0.2 * i)}*(0.5-0.5*cos(${t}*2*PI)))`;
+        zoom.push(`scale=w='iw*${grow}':h='ih*${grow}':eval=frame`);
         break;
       }
       case 'soft-blur': filters.push(`gblur=sigma=${num(20 * i * k)}`); break;
@@ -119,7 +121,8 @@ function buildFfmpegEffectFilters(effects, { time = 't', k = 1, id = 'fx' } = {}
       case 'invert': filters.push(`lutrgb=r='val+(255-2*val)*${num(i)}':g='val+(255-2*val)*${num(i)}':b='val+(255-2*val)*${num(i)}'`); break;
     }
   });
-  return { filters: filters.length ? ['format=gbrap', ...filters, 'format=rgba'] : [], x, y };
+  // `zoom` changes the frame size, so it goes after every conversion: a later one would scale the picture back
+  return { filters: filters.length ? ['format=gbrap', ...filters, 'format=rgba'] : [], zoom, x, y };
 }
 
 /** Clips that reach the output, bottom layer first. */
@@ -127,7 +130,8 @@ function usedClips(project) {
   const layer = c => (c.type === 'overlay' ? 1 : 0);
   return project.clips
     .filter(c => c.duration > 0)
-    .filter(c => (c.type === 'audio' ? !trackOf(project, c).muted : !trackOf(project, c).hidden))
+    // an effect track is switched off by either button; a lock only stops editing
+    .filter(c => (c.type === 'audio' ? !trackOf(project, c).muted : !trackOf(project, c).hidden && !(c.type === 'effect' && trackOf(project, c).muted)))
     .sort((a, b) => layer(a) - layer(b) || a.startTime - b.startTime);
 }
 
@@ -180,7 +184,7 @@ function visualChain(c, size, { fps, into, out, effects }) {
     if (a.temperature || a.tint) chain.push(`colorbalance=rm=${num((a.temperature ?? 0) / 200)}:gm=${num((a.tint ?? 0) / 200)}:bm=${num(-(a.temperature ?? 0) / 200)}`);
     if (LOOKS[a.filter]) chain.push(LOOKS[a.filter]);
   }
-  chain.push('format=rgba', ...effects);
+  chain.push('format=rgba', ...effects.filters);
   const turning = animation(c, 'rotation', 't');
   if (turning) chain.push(`rotate=a='(${turning})*PI/180':ow='hypot(iw,ih)':oh=ow:c=none`);
   else if (t.rotation) chain.push(`rotate=${num(t.rotation)}*PI/180:ow=rotw(${num(t.rotation)}*PI/180):oh=roth(${num(t.rotation)}*PI/180):c=none`);
@@ -188,6 +192,7 @@ function visualChain(c, size, { fps, into, out, effects }) {
   if (fading) chain.push(`geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*clip(${fading},0,1)'`);
   else if ((t.opacity ?? 1) < 1) chain.push(`colorchannelmixer=aa=${num(Math.max(0, t.opacity))}`);
   if (growing) chain.push(`scale=w='max(2,iw*(${growing}))':h='max(2,ih*(${growing}))':eval=frame`);
+  chain.push(...effects.zoom);
   // hold the last frame while the next clip dissolves or slides over it
   if (out && out.type !== 'Fade') chain.push(`fps=${fps}`, `tpad=stop_mode=clone:stop_duration=${out.seconds}`);
   chain.push(`setpts=PTS+${num(c.startTime)}/TB`);
@@ -253,7 +258,7 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles })
       const out = clips.map(other => transitionInto(clips, other)).find(found => found?.from === c.id);
       const shownFor = c.duration + (out && out.type !== 'Fade' ? out.seconds : 0);
       const slide = into?.type === 'Slide' ? `+W*(1-min(max((t-${num(c.startTime)})/${into.seconds},0),1))` : '';
-      filters.push(`[${index}:v]${visualChain(c, size, { fps, into, out, effects: own.filters })}[layer${index}]`);
+      filters.push(`[${index}:v]${visualChain(c, size, { fps, into, out, effects: own })}[layer${index}]`);
       filters.push(`[${canvas}][layer${index}]overlay=x='(W-w)/2+(${animation(c, 'x', local, k) ?? num((t.x ?? 0) * k)})${shakeX}${slide}':y='(H-h)/2+(${animation(c, 'y', local, k) ?? num((t.y ?? 0) * k)})${shakeY}':eof_action=pass:enable='between(t,${num(c.startTime)},${num(c.startTime + shownFor)})'[${next}]`);
       canvas = next;
     }
@@ -264,23 +269,28 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles })
     index++;
   }
 
-  // effect clips work on the finished picture, below the captions
+  // captions are drawn first, so that effect clips change them along with the picture
+  if (subtitles) {
+    filters.push(`[${canvas}]ass=${subtitles}[captioned]`);
+    canvas = 'captioned';
+  }
   clips.filter(c => c.type === 'effect').forEach((c, n) => {
     const local = `(t-${num(c.startTime)})`;
     const fx = buildFfmpegEffectFilters(effectsOf(c), { time: local, k, id: `adjust${n}` });
-    if (!fx.filters.length && !fx.x.length) return;
+    const changes = [...fx.filters, ...fx.zoom];
+    if (!changes.length && !fx.x.length) return;
     const during = `enable='between(t,${num(c.startTime)},${num(c.startTime + c.duration)})'`;
     const x = fx.x.map(e => `+${e}`).join('');
     const y = fx.y.map(e => `+${e}`).join('');
     filters.push(`[${canvas}]split[keep${n}][copy${n}]`);
-    filters.push(`[copy${n}]${fx.filters.join(',') || 'null'}[changed${n}]`);
+    filters.push(`[copy${n}]${['format=rgba', ...changes].join(',')}[changed${n}]`);
     // black under the changed picture, so a shake does not show the unchanged one at the edges
     filters.push(`[keep${n}]drawbox=c=black:t=fill:${during}[under${n}]`);
     filters.push(`[under${n}][changed${n}]overlay=x='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(W-w)/2${x},0)':y='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(H-h)/2${y},0)':eof_action=pass:${during}[adjusted${n}]`);
     canvas = `adjusted${n}`;
   });
 
-  filters.push(`[${canvas}]${subtitles ? `ass=${subtitles},` : ''}format=yuv420p[vout]`);
+  filters.push(`[${canvas}]format=yuv420p[vout]`);
   if (sounds.length) filters.push(`${sounds.join('')}amix=inputs=${sounds.length}:duration=longest:normalize=0,apad,atrim=duration=${duration}[aout]`);
 
   const args = ['-y', ...inputs, '-filter_complex', filters.join(';'), '-map', '[vout]'];
