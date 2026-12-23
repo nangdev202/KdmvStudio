@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const { spawn } = require('child_process'); const fs = require('fs'); const os = require('os');
 const { exportTimeline, unsupported } = require('./ffmpegExport.cjs');
+const { generateAudioAsset } = require('./audioGenerate.ts');
 const mediaIo = require('./mediaIo.cjs');
 ipcMain.handle('cutout:save', (_e, data) => {
   const folder = path.join(app.getPath('userData'), 'cutouts');
@@ -26,6 +27,7 @@ ipcMain.handle('project:open-path', (_e, filePath) => {
 });
 mediaIo.registerScheme();
 ipcMain.handle('media:pick', event => mediaIo.pick(BrowserWindow.fromWebContents(event.sender)));
+ipcMain.handle('audio:generate', async (_e, req) => generateAudioAsset(req, { outputDir: path.join(app.getPath('userData'), 'generated-audio') }));
 const exportJobs=new Map();
 ipcMain.handle('export:startFfmpegExport',async(event,payload)=>{
   const id=event.sender.id, send=(channel,data)=>{if(!event.sender.isDestroyed())event.sender.send(channel,data)};
