@@ -2847,3 +2847,6 @@ html[lang=km] .ed-tr-inspector .vts-chip{padding:0 7px;font-size:10.5px}
 .timeline .track-labels-head { display: flex; align-items: center; gap: 4px; }
 
 .vp-editor { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px; min-width: 0; border: 1px solid var(--border-subtle); border-radius: 8px; }
+
+.ed-tr-line-voice { display: flex; align-items: center; gap: 8px; flex: none; margin: 0 8px; font-size: 12px; }
+.ed-tr-line-voice .ed-tr-voice { max-width: none; flex: 1; height: 28px; }

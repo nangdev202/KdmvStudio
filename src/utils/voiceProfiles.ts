@@ -18,6 +18,12 @@ export function profileOf(id: VoiceSlot, changes: ProfileChanges = {}) {
   return { id, label: own.label?.trim() || base.label, edge: own.edge || base.edge, pitch: own.pitch || base.pitch, style: own.style?.trim() ? own.style : base.style };
 }
 
+/** Tells the worker when the following line starts, so a line can use the pause before it. */
+export function withNextStart<T extends { index: number; startSec: number }>(targets: T[], all: T[]): Array<T & { nextStartSec?: number }> {
+  const starts = all.map((s) => s.startSec).sort((a, b) => a - b);
+  return targets.map((t) => ({ ...t, nextStartSec: starts.find((start) => start > t.startSec) }));
+}
+
 export interface SlotVoice { voice: string; pitch: string; stylePrompt: string; refWav: string }
 
 /** What the worker needs to speak each profile with this provider. */

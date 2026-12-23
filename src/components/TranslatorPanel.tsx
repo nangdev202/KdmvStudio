@@ -42,7 +42,7 @@ import type { PipelineCue, PipelineStage } from '../types/autoPipeline';
 import type { TtsProviderId } from '../types/audioGen';
 import { keepVoices } from '../utils/keepVoices';
 import { onlinePatch, onlineRequest } from '../utils/onlineVoice';
-import { profileOf, slotVoices, VOICE_SLOTS, type VoiceSlot } from '../utils/voiceProfiles';
+import { profileOf, slotVoices, withNextStart, VOICE_SLOTS, type VoiceSlot } from '../utils/voiceProfiles';
 import { VoiceProfilesEditor } from './VoiceProfilesEditor';
 
 const onlineStop = { current: false, id: '' };
@@ -506,7 +506,7 @@ export function TranslatorSidebar() {
   /** Lines VoxCPM2 cannot speak go to Edge TTS only when online fallback is allowed. */
   const dubSegments = async (targets: TranslatorSegment[]): Promise<{ canceled?: boolean }> => {
     const payload = (segments: TranslatorSegment[]) => ({
-      segments,
+      segments: withNextStart(segments, useTranslatorStore.getState().segments),
       provider: settings.ttsProvider,
       voice: settings.khmerVoice,
       baseSpeed: settings.speechSpeed,
@@ -533,7 +533,7 @@ export function TranslatorSidebar() {
       if (provider === 'edge_tts') {
         appendLog('WARN', `VoxCPM2 failed for ${segments.length} line(s). Using Edge TTS (online fallback is on).`);
         const voice = settings.khmerVoice === 'voxcpm2-female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
-        request = { segments, provider: 'edge_tts', voice, voices: slotVoices('edge_tts', {}, settings.voiceProfiles), baseSpeed: settings.speechSpeed };
+        request = { segments: withNextStart(segments, useTranslatorStore.getState().segments), provider: 'edge_tts', voice, voices: slotVoices('edge_tts', {}, settings.voiceProfiles), baseSpeed: settings.speechSpeed };
       }
       canceled = Boolean((await run(request))?.canceled);
       const now = new Map(useTranslatorStore.getState().segments.map((s) => [String(s.index), s.status.toLowerCase()]));
@@ -1387,7 +1387,7 @@ export function TranslatorSegmentsInspector() {
         audioDurationSec: number;
         appliedSpeed: number;
       }>('tts_preview', {
-        segment: seg,
+        segment: withNextStart([seg], useTranslatorStore.getState().segments)[0],
         provider: settings.ttsProvider,
         voice: settings.khmerVoice,
         baseSpeed: settings.speechSpeed,

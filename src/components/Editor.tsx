@@ -68,6 +68,7 @@ import { AudioGenerateModal } from './AudioGenerateModal';
 import { sliderToZoom, zoomForSpan, zoomToSlider } from '../utils/timelineZoom';
 import { clipsInView, tracksToShow, viewPage } from '../utils/timelineView';
 import { TimelineOverview } from './timeline/TimelineOverview';
+import { LineVoiceSelect } from './LineVoiceSelect';
 import { TranslatorSegmentsInspector, TranslatorSidebar } from './TranslatorPanel';
 import { Button } from './ui/Button';
 import { useEditorStore } from '../store/editorStore';
@@ -851,6 +852,7 @@ export function Editor() {
             <button type="button" className="vts-btn-secondary" onClick={() => useTimelineStore.getState().selectClip(null)}>
               ← {tr("Khmer Segments")}
             </button>
+            {timeline.selectedClipId?.startsWith('vts-sub-') && <LineVoiceSelect index={Number(timeline.selectedClipId.slice('vts-sub-'.length))} />}
             <Inspector />
           </div>
         ) : (

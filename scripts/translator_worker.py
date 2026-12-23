@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 KHMER_FONT_FAMILY = "Kantumruy Pro"
-MAX_FIT_SPEED = 1.30
+MAX_FIT_SPEED = 1.50
 GEMINI_REST_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 )
@@ -1019,6 +1019,26 @@ def cached_tts(
     return done, False
 
 
+def trim_silence(source: Path, target: Path, ffmpeg_bin: Optional[str] = None) -> Path:
+    """Voices pad a line with about a second of silence, which must not count against its time."""
+    ffmpeg = find_ffmpeg(ffmpeg_bin)
+    if not ffmpeg:
+        return source
+    proc = subprocess.run(
+        [ffmpeg, "-y", "-i", str(source), "-af", TRIM_SILENCE, "-c:a", "pcm_s16le", str(target)],
+        capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0, check=False,
+    )
+    return target if proc.returncode == 0 and _wav_seconds(str(target)) > 0.05 else source
+
+
+def speaking_window(seg: dict[str, Any]) -> float:
+    """A line may run on into the pause after its subtitle, up to where the next line starts."""
+    start = float(seg["startSec"])
+    own = float(seg["endSec"]) - start
+    following = seg.get("nextStartSec")
+    return max(0.2, own if following is None else max(own, float(following) - start - 0.05))
+
+
 def synthesize_and_fit_segment(
     seg: dict[str, Any],
     provider: str,
@@ -1046,8 +1066,9 @@ def synthesize_and_fit_segment(
         voxcpm_opts = {**(voxcpm_opts or {}), "refWav": ref, "stylePrompt": ""}
 
     raw_audio, reused = cached_tts(text, provider, voice, base_speed, work_dir.parent / "cache", voxcpm_opts, pitch)
+    raw_audio = trim_silence(raw_audio, work_dir / f"seg_{idx:04d}_{int(time.time() * 1000)}_trim.wav", ffmpeg_bin)
     raw_dur = probe_audio_duration(str(raw_audio), ffmpeg_bin)
-    slot_dur = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
+    slot_dur = speaking_window(seg)
     # For local VoxCPM2, combine user base_speed with automatic slot fit speed
     effective_raw_dur = raw_dur / max(0.5, base_speed) if provider == "voxcpm2" else raw_dur
     fit_speed, status = compute_fit_plan(effective_raw_dur, slot_dur, max_speed=MAX_FIT_SPEED)
@@ -1197,7 +1218,7 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
             reused_count += int(bool(res.get("reused")))
             if res["status"] == "overflow":
                 overflow_count += 1
-                slot = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
+                slot = speaking_window(seg)
                 emit_log(
                     "WARN",
                     f"Segment #{seg['index']}: overflow ({res['audioDurationSec']:.2f}s > {slot:.2f}s at {res['appliedSpeed']:.2f}x).",
