@@ -2,7 +2,12 @@ node_modules
 dist
 release
 .git
+**/.git
+*.tsbuildinfo
+**/*.tsbuildinfo
 .npm-cache
 .venv
-__pycache__
+# a bare name only matches at the root here, unlike in .gitignore
+**/__pycache__
+**/*.pyc
 *.log

@@ -4,8 +4,10 @@ const os = require('os');
 const path = require('path');
 const { ffmpegBinary } = require('./tools.cjs');
 const { getDeviceProfile } = require('./deviceProfile.cjs');
+const processControl = require('./processControl.cjs');
+const { hasMask, keyFilters, maskExpression } = require('./compositing.ts');
 
-const SIZES = { '720p': 720, '1080p': 1080, '4K': 2160 };
+const SIZES = { '720p': 720, '1080p': 1080, '1920p': 1920, '4K': 2160 };
 const RATIOS = { '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:3': 4 / 3 };
 const LOOKS = {
   Cinematic: 'eq=contrast=1.12:saturation=1.1',
@@ -30,6 +32,12 @@ function frameSize(resolution = '1080p', aspectRatio = '16:9') {
 }
 
 const speedOf = c => Math.max(0.1, Math.min(10, c.speed ?? c.speedConfig?.speed ?? 1));
+const speedCurveOf = c => c.speedConfig?.mode === 'curve' ? c.speedConfig.points : c.speedMode === 'curve' && c.speedCurve?.points ? c.speedCurve.points.map((p,i)=>({x:i/3,y:p.y*10})) : null;
+function curveRates(c, count = 24) {
+  const points=(speedCurveOf(c)||[]).slice().sort((a,b)=>a.x-b.x);if(points.length<2)return null;
+  const sample=t=>{const i=points.findIndex(p=>p.x>=t);if(i<=0)return points[0].y;if(i<0)return points.at(-1).y;const a=points[i-1],b=points[i];return a.y+(b.y-a.y)*(t-a.x)/Math.max(.0001,b.x-a.x);};
+  return Array.from({length:count},(_,i)=>Math.max(.1,Math.min(10,(sample((i+.5)/count)+sample(i/count)+sample((i+1)/count))/3)));
+}
 
 function atempo(speed) {
   const steps = [];
@@ -154,21 +162,31 @@ function transitionInto(clips, clip) {
 function unsupported(project) {
   const clips = usedClips(project);
   const found = [];
-  if (clips.some(c => c.speedMode === 'curve' || c.speedConfig?.mode === 'curve')) found.push('speed curves');
   if (clips.some(c => c.type === 'text' && c.transform?.keyframes?.length)) found.push('keyframes on text');
-  if (clips.some(c => c.mask && c.mask.shape !== 'none')) found.push('masks');
   return found;
 }
 
-function visualChain(c, size, { fps, into, out, effects }) {
+const lutFilter = file => `lut3d=file=${file}:interp=tetrahedral`;
+
+/** The name of the baked LUT for a clip. A clip that has one must never export without it. */
+function lutFileOf(clip, lutFiles) {
+  if (!clip.lut) return null;
+  const file = lutFiles?.[clip.id];
+  if (!file) throw new Error(`The LUT "${clip.lut.name}" on "${clip.name}" was not loaded.`);
+  return file;
+}
+
+function visualChain(c, size, { fps, into, out, effects, lut, id = 0 }) {
   const speed = speedOf(c);
+  const curve = curveRates(c);
   const t = c.transform ?? {};
   const a = c.adjustments;
   const chain = c.freeze
     ? [`trim=start=${num(c.inPoint)}`, 'setpts=PTS-STARTPTS', 'trim=end_frame=1', `tpad=stop_mode=clone:stop_duration=${num(c.duration)}`, `fps=${fps}`, `trim=duration=${num(c.duration)}`]
-    : [`trim=start=${num(c.inPoint)}:duration=${num(c.duration * speed)}`, 'setpts=PTS-STARTPTS'];
+    : curve ? [] : [`trim=start=${num(c.inPoint)}:duration=${num(c.duration * speed)}`, 'setpts=PTS-STARTPTS'];
   if (c.reversed && !c.freeze) chain.push('reverse', 'setpts=PTS-STARTPTS');
-  if (!c.freeze) chain.push(`setpts=PTS/${num(speed)}`);
+  if (!c.freeze && !curve) chain.push(`setpts=PTS/${num(speed)}`);
+  if(curve)chain.push(`fps=${fps}`,`trim=duration=${num(c.duration)}`,'setpts=PTS-STARTPTS');
   if (t.keyframes?.length) chain.push(`fps=${fps}`);
   if (c.mirror) chain.push('hflip');
   if (c.blur > 0) chain.push(`gblur=sigma=${num(c.blur / 5)}`);
@@ -177,14 +195,19 @@ function visualChain(c, size, { fps, into, out, effects }) {
   const growing = animation(c, 'scale', 't');
   const scale = growing ? 1 : Math.max(0.05, t.scale ?? 1);
   chain.push(`scale=${even(size.width * scale)}:${even(size.height * scale)}:force_original_aspect_ratio=decrease`, 'setsar=1', 'format=rgba');
-  if (c.chromaKey?.enabled) {
-    const k = c.chromaKey;
-    chain.push(`chromakey=color=0x${k.color.replace('#', '')}:similarity=${num(Math.max(0.01, Math.min(1, k.similarity)))}:blend=${num(k.smoothness)}`);
-  }
+  // key, then grade, then mask: the order the preview draws them in
+  if (c.chromaKey?.enabled) chain.push(...keyFilters(c.chromaKey));
+  if (lut) chain.push('format=rgba', lutFilter(lut));
   if (a) {
-    chain.push(`eq=brightness=${num((a.exposure ?? 0) / 200)}:contrast=${num(1 + (a.contrast ?? 0) / 100)}:saturation=${num(1 + (a.saturation ?? 0) / 100)}`);
-    if (a.temperature || a.tint) chain.push(`colorbalance=rm=${num((a.temperature ?? 0) / 200)}:gm=${num((a.tint ?? 0) / 200)}:bm=${num(-(a.temperature ?? 0) / 200)}`);
-    if (LOOKS[a.filter]) chain.push(LOOKS[a.filter]);
+    const grade = [`eq=brightness=${num((a.exposure ?? 0) / 200)}:contrast=${num(1 + (a.contrast ?? 0) / 100)}:saturation=${num(1 + (a.saturation ?? 0) / 100)}`];
+    if (a.temperature || a.tint) grade.push(`colorbalance=rm=${num((a.temperature ?? 0) / 200)}:gm=${num((a.tint ?? 0) / 200)}:bm=${num(-(a.temperature ?? 0) / 200)}`);
+    if (LOOKS[a.filter]) grade.push(LOOKS[a.filter]);
+    // `eq` has no alpha, so transparency is set aside and put back
+    chain.push(`format=rgba,split[grade${id}c][grade${id}a];[grade${id}a]alphaextract[grade${id}m];[grade${id}c]${grade.join(',')},format=gbrp[grade${id}g];[grade${id}g][grade${id}m]alphamerge`);
+  }
+  if (hasMask(c.mask)) {
+    // the mask is worked out once from the first frame, at whatever size the picture has here
+    chain.push(`format=rgba,split=3[mask${id}c][mask${id}a][mask${id}s];[mask${id}s]trim=end_frame=1,format=gray,geq=lum='${maskExpression(c.mask)}'[mask${id}m];[mask${id}a]alphaextract[mask${id}o];[mask${id}o][mask${id}m]blend=all_mode=multiply[mask${id}x];[mask${id}c][mask${id}x]alphamerge`);
   }
   chain.push('format=rgba', ...effects.filters);
   const turning = animation(c, 'rotation', 't');
@@ -205,6 +228,13 @@ function visualChain(c, size, { fps, into, out, effects }) {
   return chain.join(',');
 }
 
+function appendCurveVideo(filters, c, input, id) {
+  const rates=curveRates(c);if(!rates)return null;let offset=0;const labels=[];const sources=rates.map((_,i)=>`vsrc${id}_${i}`);const outputDuration=c.duration/rates.length;
+  filters.push(`[${input}:v]split=${rates.length}${sources.map(s=>`[${s}]`).join('')}`);
+  rates.forEach((rate,i)=>{const label=`vc${id}_${i}`;labels.push(`[${label}]`);filters.push(`[${sources[i]}]trim=start=${num(c.inPoint+offset)}:duration=${num(outputDuration*rate)},setpts=(PTS-STARTPTS)/${num(rate)}[${label}]`);offset+=outputDuration*rate;});
+  const out=`vcurve${id}`;filters.push(`${labels.join('')}concat=n=${rates.length}:v=1:a=0[${out}]`);return out;
+}
+
 function voiceEffectFilters(effect) {
   switch (effect) {
     case 'deep': return ['aresample=48000', `asetrate=${Math.round(48000 * 2 ** (-4 / 12))}`, 'aresample=48000', atempo(1 / 2 ** (-4 / 12))];
@@ -219,9 +249,10 @@ function voiceEffectFilters(effect) {
 
 function audioChain(c) {
   const speed = speedOf(c);
-  const chain = [`atrim=start=${num(c.inPoint)}:duration=${num(c.duration * speed)}`, 'asetpts=PTS-STARTPTS'];
+  const curve=curveRates(c);
+  const chain = curve ? [`atrim=duration=${num(c.duration)}`,'asetpts=PTS-STARTPTS'] : [`atrim=start=${num(c.inPoint)}:duration=${num(c.duration * speed)}`, 'asetpts=PTS-STARTPTS'];
   if (c.reversed) chain.push('areverse', 'asetpts=PTS-STARTPTS');
-  if (speed !== 1) chain.push(atempo(speed));
+  if (speed !== 1 && !curve) chain.push(atempo(speed));
   if (c.denoise) chain.push('afftdn=nf=-25');
   if (c.voiceEffect && c.voiceEffect !== 'none') chain.push(...voiceEffectFilters(c.voiceEffect));
   if (c.pitch) {
@@ -236,11 +267,24 @@ function audioChain(c) {
   return chain.join(',');
 }
 
-/** 'music' is lowered while a 'voice' plays. A video's own sound counts as speech unless it was given another role. */
-function duckingRole(c) {
+function appendAudioFilters(filters, c, input, index) {
+  const rates=curveRates(c);let label=`${input}:a`;
+  if(rates){let offset=0;const pieces=[];const outputDuration=c.duration/rates.length;const sources=rates.map((_,i)=>`asrc${index}_${i}`);filters.push(`[${input}:a]asplit=${rates.length}${sources.map(s=>`[${s}]`).join('')}`);rates.forEach((rate,i)=>{const part=`ac${index}_${i}`;pieces.push(`[${part}]`);filters.push(`[${sources[i]}]atrim=start=${num(c.inPoint+offset)}:duration=${num(outputDuration*rate)},asetpts=PTS-STARTPTS,${atempo(rate)}[${part}]`);offset+=outputDuration*rate;});label=`acurve${index}`;filters.push(`${pieces.join('')}concat=n=${rates.length}:v=0:a=1[${label}]`);}
+  filters.push(`[${label}]${audioChain(c)}[sound${index}]`);
+}
+
+/**
+ * 'music' is lowered while a 'voice' plays. The role chosen on the clip wins; without one, the track and clip names
+ * decide, the same way as the VO / BGM / SFX badge (src/utils/audioRoleBadge.ts — a test keeps the two in step).
+ */
+function duckingRole(c, track = {}) {
   if (c.audioRole === 'music') return 'music';
-  if (c.audioRole === 'dialogue' || c.audioRole === 'voice' || (!c.audioRole && c.type !== 'audio')) return 'voice';
-  return 'other';
+  if (c.audioRole === 'dialogue' || c.audioRole === 'voice') return 'voice';
+  if (c.audioRole) return 'other';
+  const names = `${track.name ?? ''} ${c.name ?? ''}`.toLowerCase();
+  if (/bgm|music|accompaniment|instrumental/.test(names)) return 'music';
+  if (/sfx|effect|foley/.test(names)) return 'other';
+  return (track.type ?? c.type) === 'video' || c.type === 'video' || /voice|vocal/.test(names) ? 'voice' : 'other';
 }
 
 /** Mixes the clip sounds into [aout]; with auto ducking on, the speech drives a compressor on the music. */
@@ -286,7 +330,48 @@ function videoEncodeArgs(options = {}, hwEncoder = 'libx264') {
   return ['-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(crf), '-threads', '0'];
 }
 
-function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, fontsDir, hwEncoder }) {
+/** Containers that can carry transparency. */
+const ALPHA = {
+  prores: { pixels: 'yuva444p10le', video: ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le'], audio: ['-c:a', 'pcm_s16le'] },
+  webm: { pixels: 'yuva420p', video: ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-auto-alt-ref', '0', '-row-mt', '1'], audio: ['-c:a', 'libopus', '-b:a', '160k'] },
+};
+
+/** `loudnorm` that reports the mix, or (given its measurements) brings it to the target. */
+function loudnormFilter({ i, tp, lra = 11 }, measured) {
+  const target = `loudnorm=I=${num(i)}:TP=${num(tp)}:LRA=${num(Math.min(50, Math.max(lra, measured?.lra ?? 0)))}`;
+  if (!measured) return `${target}:print_format=json`;
+  return `${target}:measured_I=${num(measured.integrated)}:measured_TP=${num(measured.truePeak)}:measured_LRA=${num(measured.lra)}:measured_thresh=${num(measured.threshold)}:offset=${num(measured.offset)}:linear=true,aresample=48000`;
+}
+
+/** Reads the report `loudnorm` prints. Null for a silent mix. */
+function parseLoudness(log) {
+  const found = /\{[^{}]*"input_i"[^{}]*\}/.exec(log);
+  if (!found) throw new Error('FFmpeg did not report a loudness.');
+  const data = JSON.parse(found[0]);
+  const measured = {
+    integrated: Number(data.input_i), truePeak: Number(data.input_tp), lra: Number(data.input_lra),
+    threshold: Number(data.input_thresh), offset: Number(data.target_offset),
+  };
+  return Object.values(measured).every(Number.isFinite) ? measured : null;
+}
+
+/** Arguments that play only the timeline's sound into `loudnorm`; null when it has none. */
+function buildLoudnessArgs({ project, hasAudio, target }) {
+  const clips = usedClips(project).filter(c => c.type !== 'text' && c.type !== 'effect' && !c.freeze && !IMAGE.test(c.src) && !trackOf(project, c).muted && hasAudio(c.src));
+  if (!clips.length) return null;
+  const duration = num(Math.max(0, ...usedClips(project).map(c => c.startTime + c.duration)));
+  const inputs = clips.flatMap(c => ['-i', c.src]);
+  const sounds = clips.map((c, i) => ({ label: `[sound${i}]`, role: duckingRole(c, trackOf(project, c)) }));
+  const filters = [];
+  clips.forEach((c,i)=>appendAudioFilters(filters,c,i,i));
+  filters.push(...mixSounds(sounds, project.autoDucking, duration),`[aout]${loudnormFilter(target)}[measured]`);
+  return ['-hide_banner', '-nostats', ...inputs, '-filter_complex', filters.join(';'), '-map', '[measured]', '-f', 'null', '-'];
+}
+
+function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, fontsDir, hwEncoder, lutFiles, loudness }) {
+  const alpha = ALPHA[options.alpha];
+  // without this `overlay` drops the transparency of the picture under it
+  const keepAlpha = alpha ? ':format=auto' : '';
   const clips = usedClips(project);
   const duration = num(Math.max(0, ...clips.map(c => c.startTime + c.duration)));
   if (!duration) throw new Error('The timeline is empty.');
@@ -295,7 +380,7 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
   const fps = options.fps ?? 30;
   const k = size.height / (RATIOS[options.aspectRatio] < 1 ? 1920 : 1080);
   const inputs = [];
-  const filters = [`color=c=black:s=${size.width}x${size.height}:r=${fps}:d=${duration}[base]`];
+  const filters = [`color=c=black${alpha ? '@0' : ''}:s=${size.width}x${size.height}:r=${fps}:d=${duration}${alpha ? ',format=rgba' : ''}[base]`];
   const sounds = [];
   let canvas = 'base';
   let index = 0;
@@ -322,13 +407,14 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
         : into?.type === 'Wipe Right'
         ? `-W*(1-min(max((t-${num(c.startTime)})/${into.seconds},0),1))`
         : '';
-      filters.push(`[${index}:v]${visualChain(c, size, { fps, into, out, effects: own })}[layer${index}]`);
-      filters.push(`[${canvas}][layer${index}]overlay=x='(W-w)/2+(${animation(c, 'x', local, k) ?? num((t.x ?? 0) * k)})${shakeX}${slide}':y='(H-h)/2+(${animation(c, 'y', local, k) ?? num((t.y ?? 0) * k)})${shakeY}':eof_action=pass:enable='between(t,${num(c.startTime)},${num(c.startTime + shownFor)})'[${next}]`);
+      const curved=appendCurveVideo(filters,c,index,index);
+      filters.push(`${curved?`[${curved}]`:`[${index}:v]`}${visualChain(c, size, { fps, into, out, effects: own, lut: lutFileOf(c, lutFiles), id: index })}[layer${index}]`);
+      filters.push(`[${canvas}][layer${index}]overlay=x='(W-w)/2+(${animation(c, 'x', local, k) ?? num((t.x ?? 0) * k)})${shakeX}${slide}':y='(H-h)/2+(${animation(c, 'y', local, k) ?? num((t.y ?? 0) * k)})${shakeY}':eof_action=pass${keepAlpha}:enable='between(t,${num(c.startTime)},${num(c.startTime + shownFor)})'[${next}]`);
       canvas = next;
     }
     if (!image && !c.freeze && !trackOf(project, c).muted && hasAudio(c.src)) {
-      filters.push(`[${index}:a]${audioChain(c)}[sound${index}]`);
-      sounds.push({ label: `[sound${index}]`, role: duckingRole(c) });
+      appendAudioFilters(filters,c,index,index);
+      sounds.push({ label: `[sound${index}]`, role: duckingRole(c, trackOf(project, c)) });
     }
     index++;
   }
@@ -337,7 +423,8 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
   clips.filter(c => c.type === 'effect').forEach((c, n) => {
     const local = `(t-${num(c.startTime)})`;
     const fx = buildFfmpegEffectFilters(effectsOf(c), { time: local, k, id: `adjust${n}` });
-    const changes = [...fx.filters, ...fx.zoom];
+    const lut = lutFileOf(c, lutFiles);
+    const changes = [...(lut ? [lutFilter(lut)] : []), ...fx.filters, ...fx.zoom];
     if (!changes.length && !fx.x.length) return;
     const during = `enable='between(t,${num(c.startTime)},${num(c.startTime + c.duration)})'`;
     const x = fx.x.map(e => `+${e}`).join('');
@@ -345,20 +432,29 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
     filters.push(`[${canvas}]split[keep${n}][copy${n}]`);
     filters.push(`[copy${n}]${['format=rgba', ...changes].join(',')}[changed${n}]`);
     // black under the changed picture, so a shake does not show the unchanged one at the edges
-    filters.push(`[keep${n}]drawbox=c=black:t=fill:${during}[under${n}]`);
-    filters.push(`[under${n}][changed${n}]overlay=x='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(W-w)/2${x},0)':y='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(H-h)/2${y},0)':eof_action=pass:${during}[adjusted${n}]`);
+    filters.push(`[keep${n}]drawbox=c=black${alpha ? '@0:replace=1' : ''}:t=fill:${during}[under${n}]`);
+    filters.push(`[under${n}][changed${n}]overlay=x='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(W-w)/2${x},0)':y='if(between(t,${num(c.startTime)},${num(c.startTime + c.duration)}),(H-h)/2${y},0)':eof_action=pass${keepAlpha}:${during}[adjusted${n}]`);
     canvas = `adjusted${n}`;
   });
 
   const escFonts = fontsDir ? String(fontsDir).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'") : '';
-  const assFilter = subtitles ? (escFonts ? `ass=${subtitles}:fontsdir='${escFonts}',` : `ass=${subtitles},`) : '';
-  filters.push(`[${canvas}]${assFilter}format=yuv420p[vout]`);
+  const assAlpha = alpha ? ':alpha=1' : '';
+  const assFilter = subtitles ? (escFonts ? `ass=${subtitles}:fontsdir='${escFonts}'${assAlpha},` : `ass=${subtitles}${assAlpha},`) : '';
+  // a vertical version of a wider timeline: the middle of the picture, with captions drawn on the cut frame
+  const crop = options.crop === '9:16' && size.width > size.height * 9 / 16 ? `crop=${even(size.height * 9 / 16)}:${size.height},` : '';
+  filters.push(`[${canvas}]${crop}${assFilter}format=${alpha?.pixels ?? 'yuv420p'}[vout]`);
   if (sounds.length) filters.push(...mixSounds(sounds, project.autoDucking, duration));
 
+  let mixed = '[aout]';
+  if (sounds.length && loudness?.measured) {
+    filters.push(`[aout]${loudnormFilter(loudness, loudness.measured)}[mastered]`);
+    mixed = '[mastered]';
+  }
   const args = ['-y', ...inputs, '-filter_complex', filters.join(';'), '-map', '[vout]'];
-  if (sounds.length) args.push('-map', '[aout]', '-c:a', 'aac', '-b:a', '192k');
-  const vArgs = hwEncoder ? videoEncodeArgs(options, hwEncoder) : ['-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(options.crf ?? 23)];
-  args.push(...vArgs, '-r', String(fps), '-t', String(duration), '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output);
+  if (sounds.length) args.push('-map', mixed, ...(alpha?.audio ?? ['-c:a', 'aac', '-b:a', '192k']));
+  const vArgs = alpha ? [...alpha.video, ...(options.alpha === 'webm' ? ['-crf', String(options.crf ?? 28)] : [])]
+    : hwEncoder ? videoEncodeArgs(options, hwEncoder) : ['-c:v', 'libx264', '-preset', options.preset ?? 'medium', '-crf', String(options.crf ?? 23)];
+  args.push(...vArgs, '-r', String(fps), '-t', String(duration), ...(options.alpha === 'webm' ? [] : ['-movflags', '+faststart']), '-progress', 'pipe:1', '-nostats', output);
   return { args, duration };
 }
 
@@ -375,11 +471,38 @@ function capture(command, args) {
   });
 }
 
+const KHMER_FONTS = ['Khmer OS Siemreap', 'Khmer OS Muol Light', 'Battambang'];
+const systemFontDirs = () => [
+  process.env.SystemRoot && path.join(process.env.SystemRoot, 'Fonts'),
+  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Microsoft', 'Windows', 'Fonts'),
+  '/Library/Fonts', path.join(os.homedir(), 'Library', 'Fonts'), '/usr/share/fonts', path.join(os.homedir(), '.fonts'),
+].filter(Boolean);
+
+/**
+ * A Khmer font that is not there makes libass guess, and a guess can clip subscripts or show boxes. Such a font
+ * is swapped for the bundled Kantumruy Pro. A family counts as present when a font file is named after it.
+ */
+function withAvailableFonts(ass, dirs) {
+  const plain = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const files = dirs.flatMap((dir) => {
+    try { return fs.readdirSync(dir, { recursive: true }).map((f) => plain(path.basename(String(f)))); } catch { return []; }
+  });
+  return KHMER_FONTS.filter((family) => !files.some((f) => f.startsWith(plain(family))))
+    .reduce((text, family) => text.split(`\\fn${family}`).join('\\fnKantumruy Pro').split(`,${family},`).join(',Kantumruy Pro,'), ass);
+}
+
 /** Renders to a temporary file first, so a cancel or failure leaves `output` untouched. */
-function exportTimeline({ project, output, options = {}, subtitles }, onProgress = () => {}, ffmpeg = ffmpegBinary()) {
+function exportTimeline({ project, output, options = {}, subtitles, luts, loudness }, onProgress = () => {}, ffmpeg = ffmpegBinary()) {
   let child;
   let cancelled = false;
+  let paused = false;
   const stopIfCancelled = () => { if (cancelled) throw new Error('Export cancelled'); };
+  const running = () => child && child.exitCode === null && child.pid;
+  const started = spawned => {
+    child = spawned;
+    if (paused && spawned.pid) processControl.suspend(spawned.pid).catch(() => {});
+    return spawned;
+  };
 
   async function render() {
     const media = usedClips(project).filter(c => c.type !== 'text' && c.type !== 'effect');
@@ -396,16 +519,25 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
     stopIfCancelled();
 
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'kdmv-export-'));
-    const partial = `${output}.part.mp4`;
+    const partial = `${output}.part${path.extname(output) || '.mp4'}`;
     try {
-      if (subtitles) fs.writeFileSync(path.join(work, 'captions.ass'), subtitles, 'utf8');
       const bundledFonts = path.join(__dirname, '..', 'public', 'fonts');
+      if (subtitles) fs.writeFileSync(path.join(work, 'captions.ass'), withAvailableFonts(subtitles, [bundledFonts, ...systemFontDirs()]), 'utf8');
       const fontsDir = fs.existsSync(bundledFonts) ? bundledFonts : undefined;
+      const lutFiles = {};
+      Object.entries(luts ?? {}).forEach(([clipId, text], i) => {
+        fs.writeFileSync(path.join(work, `lut${i}.cube`), text, 'utf8');
+        lutFiles[clipId] = `lut${i}.cube`;
+      });
+      let measured = null;
+      const measureArgs = loudness && buildLoudnessArgs({ project, hasAudio: src => audio.has(src), target: loudness });
+      if (measureArgs) measured = await measure(measureArgs);
+      stopIfCancelled();
       const profile = getDeviceProfile();
       const hwEncoder = options.hardwareAcceleration === false ? 'libx264' : profile.hwEncoder;
-      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass', fontsDir, hwEncoder });
+      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass', fontsDir, hwEncoder, lutFiles, loudness: measured && { ...loudness, measured } });
       await new Promise((resolve, reject) => {
-        child = spawn(ffmpeg, args, { cwd: work });
+        started(spawn(ffmpeg, args, { cwd: work }));
         let buffer = '';
         let log = '';
         child.stdout.on('data', data => {
@@ -430,10 +562,49 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
     }
   }
 
+  /** The first of the two passes: how loud the mix is now. */
+  function measure(args) {
+    return new Promise((resolve, reject) => {
+      const pass = started(spawn(ffmpeg, args));
+      let log = '';
+      pass.stderr.on('data', data => { log = (log + data).slice(-4000); });
+      pass.on('error', reject);
+      pass.on('close', code => {
+        if (cancelled) return reject(new Error('Export cancelled'));
+        if (code !== 0) return reject(new Error(`Loudness measurement failed: ${log.trim().split('\n').slice(-3).join(' ')}`));
+        try { resolve(parseLoudness(log)); } catch (error) { reject(error); }
+      });
+    });
+  }
+
   return {
     promise: render(),
     cancel: () => { cancelled = true; child?.kill('SIGKILL'); },
+    pause: async () => {
+      paused = true;
+      if (!running()) return;
+      const target = child;
+      await processControl.suspend(target.pid).catch(async error => {
+        // it may simply have finished while we were reaching for it
+        await new Promise(r => setTimeout(r, 200));
+        if (target.exitCode === null) throw error;
+      });
+    },
+    resume: async () => {
+      paused = false;
+      if (running()) await processControl.resume(child.pid);
+    },
   };
 }
 
-module.exports = { exportTimeline, buildExportArgs, buildFfmpegEffectFilters, frameSize, unsupported };
+/** How loud the timeline is now; null when it is silent. */
+async function measureLoudness({ project, target }, ffmpeg = ffmpegBinary()) {
+  const audio = new Set();
+  for (const src of new Set(usedClips(project).filter(c => c.src).map(c => c.src))) {
+    if (/Stream #.*Audio:/.test(await capture(ffmpeg, ['-hide_banner', '-i', src]))) audio.add(src);
+  }
+  const args = buildLoudnessArgs({ project, hasAudio: src => audio.has(src), target });
+  return args ? parseLoudness(await capture(ffmpeg, args)) : null;
+}
+
+module.exports = { exportTimeline, buildExportArgs, buildLoudnessArgs, parseLoudness, measureLoudness, buildFfmpegEffectFilters, frameSize, unsupported, duckingRole, withAvailableFonts };

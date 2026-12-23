@@ -36,7 +36,6 @@ export interface TranslatorSegment {
 export interface TranslatorSettings {
   sourceLanguage: string;
   asrModel: 'tiny' | 'base' | 'small' | 'medium';
-  geminiApiKey: string;
   geminiModel: string;
   batchSize: number;
   ttsProvider: 'edge_tts' | 'gtts' | 'voxcpm2';

@@ -21,6 +21,7 @@ export type WhisperModelSize = 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-
 export type AsrLanguageCode = 'km' | 'en' | 'th' | 'vi' | 'zh' | 'ja' | 'ko' | 'fr' | 'auto';
 
 export interface TranscribeKeepMixRequest {
+  requestId?: string;
   clipId: string;
   sourcePath: string;
   language: AsrLanguageCode;
@@ -32,12 +33,19 @@ export interface TranscribeKeepMixRequest {
   createAccompanimentTrack?: boolean;
   /** Optional: duck BGM volume slightly during speech on export */
   duckMusicDb?: number;
+  /** Label who is speaking. Needs pyannote.audio and an HF_TOKEN; without them segments come back unlabelled with a warning. */
+  speakerLabels?: boolean;
+  /** Pull segment edges in to the audible speech. */
+  trimSilence?: boolean;
 }
 
 export interface TranscribeKeepMixResponse {
+  cancelled?: boolean;
   ok: boolean;
   segments: KhmerCaptionSegment[];
   detectedLanguage?: string;
   stems?: StemSeparationResult;
+  /** Things that were asked for but could not be done. */
+  warnings?: string[];
   error?: string;
 }

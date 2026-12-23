@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { placeholderWav } from '../../electron/audioGenerate';
+import { mapTtsErrorCode, placeholderWav, resolveTtsWorkerPath } from '../../electron/audioGenerate';
 import { segmentsToCaptions } from './khmerCaptions';
 
 describe('placeholder audio', () => {
@@ -7,6 +7,19 @@ describe('placeholder audio', () => {
     const wav = placeholderWav(3, 110);
     expect(wav.toString('ascii', 0, 4)).toBe('RIFF');
     expect(wav.length).toBe(44 + 3 * 48000 * 2);
+  });
+});
+
+describe('TTS worker selection', () => {
+  it('uses the configured worker path when provided and the bundled path otherwise', () => {
+    expect(resolveTtsWorkerPath('C:/custom/tts_worker.py', 'scripts/tts_worker.py')).toBe('C:/custom/tts_worker.py');
+    expect(resolveTtsWorkerPath('   ', 'scripts/tts_worker.py')).toBe('scripts/tts_worker.py');
+  });
+  it('maps structured VoxCPM2 worker errors to stable client codes',()=>{
+    expect(mapTtsErrorCode('MODEL_MISSING')).toBe('MODEL_MISSING');
+    expect(mapTtsErrorCode('VRAM_INSUFFICIENT')).toBe('VRAM_INSUFFICIENT');
+    expect(mapTtsErrorCode(undefined,'VoxCPM2 worker exited')).toBe('WORKER_CRASHED');
+    expect(mapTtsErrorCode(undefined,'operation timed out')).toBe('TIMEOUT');
   });
 });
 

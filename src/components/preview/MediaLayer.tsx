@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef } from 'react';
 import type { TimelineClipState } from '../../types/editor';
-import { mediaKind, mediaUrl } from '../../utils/media';
+import { isLocalPath, mediaKind, mediaUrl } from '../../utils/media';
 
 function normalizeVolume(raw?: number): number {
   if (raw == null || Number.isNaN(raw)) return 1;
@@ -117,10 +117,12 @@ export const VisualMedia = memo(function VisualMedia({
 }) {
   const ref = useSync(clip, time, playing, active, muted, playbackSpeed);
   const src = mediaUrl(clip.src);
+  // lets the LUT renderer and the scopes read the pixels
+  const crossOrigin = isLocalPath(clip.src) ? 'anonymous' : undefined;
   return mediaKind(clip.src) === 'image' ? (
-    <img className="layer-media" src={src} alt="" draggable={false} />
+    <img className="layer-media" crossOrigin={crossOrigin} src={src} alt="" draggable={false} />
   ) : (
-    <video className="layer-media" ref={ref} src={src} preload="auto" playsInline />
+    <video className="layer-media" crossOrigin={crossOrigin} ref={ref} src={src} preload="auto" playsInline />
   );
 });
 

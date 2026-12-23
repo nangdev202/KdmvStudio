@@ -2,13 +2,31 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 contextBridge.exposeInMainWorld('kdmv', {
   generateAudio: (request) => ipcRenderer.invoke('audio:generate', request),
   generateSubtitlesAudio: (request) => ipcRenderer.invoke('audio:generate-from-subtitles', request),
+  cancelSubtitleAudio: (requestId) => ipcRenderer.invoke('audio:cancel-subtitles', requestId),
+  ttsHealth: () => ipcRenderer.invoke('audio:tts-health'),
+  cancelTts: () => ipcRenderer.invoke('audio:tts-cancel'),
+  ttsHealthV2: () => ipcRenderer.invoke('tts:health'),
+  ttsSynthesize: (request) => ipcRenderer.invoke('tts:synthesize', request),
+  ttsCancel: (requestId) => ipcRenderer.invoke('tts:cancel', requestId),
+  pickVoiceReference: () => ipcRenderer.invoke('audio:pick-voice-reference'),
   onSubtitleTtsProgress: (callback) => {
     const l = (_, p) => callback(p);
     ipcRenderer.on('audio:subtitle-tts-progress', l);
     return () => ipcRenderer.removeListener('audio:subtitle-tts-progress', l);
   },
+  aiGetState: () => ipcRenderer.invoke('ai:get-state'),
+  aiSaveSettings: (patch) => ipcRenderer.invoke('ai:save-settings', patch),
+  aiSetKey: (provider, key) => ipcRenderer.invoke('ai:set-key', { provider, key }),
+  aiDeleteKey: (provider) => ipcRenderer.invoke('ai:delete-key', provider),
+  aiTest: (provider, model) => ipcRenderer.invoke('ai:test', { provider, model }),
+  setProviderKey: (providerId, apiKey) => ipcRenderer.invoke('secrets:setProviderKey', { providerId, apiKey }),
+  clearProviderKey: (providerId) => ipcRenderer.invoke('secrets:clearProviderKey', providerId),
+  getProviderStatus: () => ipcRenderer.invoke('secrets:getProviderStatus'),
+  testProvider: (providerId, model) => ipcRenderer.invoke('ai:testProvider', { providerId, model }),
   translateSubtitles: (request) => ipcRenderer.invoke('captions:translate', request),
+  cancelCaptionTranslation: (requestId) => ipcRenderer.invoke('captions:cancel', requestId),
   transcribeKhmerKeepMix: (request) => ipcRenderer.invoke('captions:transcribe-khmer', request),
+  cancelKhmerTranscription: (requestId) => ipcRenderer.invoke('captions:cancel', requestId),
   onKhmerTranscribeProgress: (callback) => {
     const l = (_, p) => callback(p);
     ipcRenderer.on('captions:transcribe-progress', l);
@@ -28,6 +46,7 @@ contextBridge.exposeInMainWorld('kdmv', {
   },
   deviceProfile: (forceRefresh) => ipcRenderer.invoke('system:device-profile', forceRefresh),
   pickMedia: () => ipcRenderer.invoke('media:pick'),
+  findMediaMatches: (missing) => ipcRenderer.invoke('media:find-matches', missing),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   startFfmpegExport: (payload) => ipcRenderer.invoke('export:startFfmpegExport', payload),
   cancelFfmpegExport: () => ipcRenderer.invoke('export:cancel'),
@@ -43,12 +62,41 @@ contextBridge.exposeInMainWorld('kdmv', {
     return () => ipcRenderer.removeListener('export:complete', l);
   },
   exportCaptions: (payload) => ipcRenderer.invoke('captions:export', payload),
+  pickLut: () => ipcRenderer.invoke('lut:pick'),
+  readLut: (filePath) => ipcRenderer.invoke('lut:read', filePath),
+  measureLoudness: (payload) => ipcRenderer.invoke('audio:measure-loudness', payload),
+  renderQueueList: () => ipcRenderer.invoke('renderQueue:list'),
+  renderQueueEnqueue: (payload) => ipcRenderer.invoke('renderQueue:enqueue', payload),
+  renderQueueControl: (command) => ipcRenderer.invoke('renderQueue:control', command),
+  onRenderQueueProgress: (callback) => {
+    const l = (_e, state) => callback(state);
+    ipcRenderer.on('renderQueue:onProgress', l);
+    return () => ipcRenderer.removeListener('renderQueue:onProgress', l);
+  },
   saveProject: (payload) => ipcRenderer.invoke('project:save', payload),
   saveProjectAs: (payload) => ipcRenderer.invoke('project:save-as', payload),
   openProject: () => ipcRenderer.invoke('project:open'),
+  saveRecoverySnapshot: (snapshot) => ipcRenderer.invoke('project:recovery-save', snapshot),
+  listRecoverySnapshots: () => ipcRenderer.invoke('project:recovery-list'),
+  clearRecoverySnapshots: () => ipcRenderer.invoke('project:recovery-clear'),
+  audioCleanStatus: () => ipcRenderer.invoke('audioClean:status'),
+  audioCleanRun: (payload) => ipcRenderer.invoke('audioClean:run', payload),
+  audioCleanCancel: () => ipcRenderer.invoke('audioClean:cancel'),
+  onAudioCleanProgress: (callback) => {
+    const l = (_e, event) => callback(event);
+    ipcRenderer.on('audioClean:progress', l);
+    return () => ipcRenderer.removeListener('audioClean:progress', l);
+  },
+  exportDiagnostics: () => ipcRenderer.invoke('diagnostics:export'),
+  recoveryStatus: () => ipcRenderer.invoke('project:recovery-status'),
+  relinkProxy: (payload) => ipcRenderer.invoke('proxy:relink', payload),
+  collectProject: (project) => ipcRenderer.invoke('project:collect', project),
   relinkPick: () => ipcRenderer.invoke('project:relink-pick'),
   ensureProxy: (payload) => ipcRenderer.invoke('proxy:ensure', payload),
+  invalidateProxySource: (sourcePath) => ipcRenderer.invoke('proxy:invalidate-source', sourcePath),
   clearProxyCache: () => ipcRenderer.invoke('proxy:clear-cache'),
+  inspectMediaCache: (payload) => ipcRenderer.invoke('media-cache:inspect', payload),
+  pruneMediaCache: (payload) => ipcRenderer.invoke('media-cache:prune', payload),
   onProxyProgress: (callback) => {
     const listener = (_, progress) => callback(progress);
     ipcRenderer.on('proxy:progress', listener);

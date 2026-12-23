@@ -15,6 +15,18 @@ describe('effect filter builders', () => {
     }
   });
 
+  it('gives the same output for the same input, at fixed values', () => {
+    const at = (id: string, intensity = 50) => ({ ...newEffect(EFFECT_PRESETS.find((p) => p.id === id)!, id), intensity });
+    expect(buildPreviewEffectStyle([at('soft-blur', 30)], 0).filter).toBe(`blur(${(20 * 0.3) / 10.8}cqmin)`);
+    expect(buildPreviewEffectStyle([at('invert', 100)], 0).filter).toBe('invert(1)');
+    expect(buildPreviewEffectStyle([at('shake', 100)], 0.5)).toMatchObject({ x: 24 * Math.sin(18.5), y: 18 * Math.cos(14.5) });
+    expect(buildPreviewEffectStyle([at('zoom-pulse', 100)], 0.5).scale).toBeCloseTo(1.2, 10);
+    for (const preset of EFFECT_PRESETS) {
+      expect(buildFfmpegEffectFilters([at(preset.id)], { time: 't', id: 'x' })).toEqual(buildFfmpegEffectFilters([at(preset.id)], { time: 't', id: 'x' }));
+      expect(buildPreviewEffectStyle([at(preset.id)], 1.25)).toEqual(buildPreviewEffectStyle([at(preset.id)], 1.25));
+    }
+  });
+
   it('ignores disabled effects', () => {
     const effect = { ...newEffect(EFFECT_PRESETS.find(p => p.id === 'rgb-split')!), enabled: false };
     expect(buildPreviewEffectStyle([effect], 0.1)).toEqual({ x: 0, y: 0, scale: 1, filter: '', overlays: [] });

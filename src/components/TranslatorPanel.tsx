@@ -1,11 +1,10 @@
+import { tr, trMessage, useLanguage } from '../i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
   Clapperboard,
   Download,
-  Eye,
-  EyeOff,
   FileDown,
   FileText,
   FileUp,
@@ -25,10 +24,36 @@ import {
 import { useMediaStore } from '../store/useMediaStore';
 import { useSettingsStore } from '../store/useSettingsStore';
 import { useTimelineStore } from '../store/useTimelineStore';
+import { useProjectStore } from '../store/useProjectStore';
 import { useTranslatorStore, type StatusFilter, type TranslatorTab } from '../store/useTranslatorStore';
 import type { TranslatorSegment, TranslatorVideoMeta } from '../types/translator';
 import { isLocalPath, mediaUrl } from '../utils/media';
 import { generateSrtSubtitles, parseSrt } from '../utils/srtSubtitles';
+import { useAiStore } from '../store/useAiStore';
+import { PROVIDERS, providerChain, savedAiKeys, routeItems, runRoute } from '../utils/aiRouter';
+import { translateCaptions } from '../utils/translate';
+import { GEMINI_MODELS } from '../utils/aiCost';
+import { KeyField } from './AiProviderControls';
+import { useAutoPipeline, type PipelineRunOptions } from '../hooks/useAutoPipeline';
+import { useAutoPipelineStore } from '../store/useAutoPipelineStore';
+import type { PipelineCue, PipelineStage } from '../types/autoPipeline';
+import type { TtsProviderId } from '../types/audioGen';
+
+const PIPELINE_PERCENT: Record<PipelineStage, number> = { idle: 2, transcribing: 15, translating: 35, checking: 45, voicing: 45, inserting: 92, complete: 100, failed: 100, cancelled: 100 };
+const CUE_STATUS = { pending: 'Transcribed', translated: 'Translated', voiced: 'Translated', inserted: 'OK', failed: 'error' } as const;
+
+/** The pipeline's lines as the panel's subtitle list shows them. */
+const asSegments = (cues: PipelineCue[]): TranslatorSegment[] =>
+  cues.map((cue, index) => ({
+    index: index + 1,
+    startSec: cue.startSec,
+    endSec: cue.endSec,
+    originalText: cue.sourceText || cue.khmerText,
+    khmerText: cue.khmerText,
+    status: CUE_STATUS[cue.status],
+    audioPath: cue.wavPath ?? null,
+    audioDurationSec: cue.durationSec,
+  }));
 
 const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: string; label: string }>> = {
   edge_tts: [
@@ -43,6 +68,12 @@ const VOICES_BY_PROVIDER: Record<'edge_tts' | 'gtts' | 'voxcpm2', Array<{ id: st
   ],
 };
 
+/** Tone and extra instructions from Settings, for the Gemini worker. */
+function translationNote() {
+  const { tone, instructions } = useAiStore.getState().settings.translation;
+  return [tone === 'natural' ? '' : `Use a ${tone === 'formal' ? 'formal and polite' : 'casual spoken'} register.`, instructions].filter(Boolean).join(' ');
+}
+
 function voxcpmPayloadFields(settings: ReturnType<typeof useTranslatorStore.getState>['settings']) {
   const voiceStyleFallback =
     settings.khmerVoice === 'voxcpm2-male'
@@ -50,7 +81,13 @@ function voxcpmPayloadFields(settings: ReturnType<typeof useTranslatorStore.getS
       : settings.khmerVoice === 'voxcpm2-female'
       ? 'A clear, warm female narrator voice'
       : '';
+  // Quality options live in Settings → Voice.
+  const { cfgValue, normalize, denoise, retryBadcase } = useAiStore.getState().settings.voxcpm;
   return {
+    voxcpmCfg: cfgValue,
+    voxcpmNormalize: normalize,
+    voxcpmDenoise: denoise,
+    voxcpmRetry: retryBadcase,
     voxcpmModelPath: settings.voxcpmModelPath,
     voxcpmDevice: settings.voxcpmDevice,
     voxcpmRefWav: settings.voxcpmRefWav,
@@ -108,7 +145,7 @@ function syncTranslatorSubtitlesToTimeline(segments: TranslatorSegment[], force 
       inPoint: 0,
       outPoint: dur,
       textStyle: {
-        fontFamily: 'Noto Sans Khmer' as const,
+        fontFamily: 'Kantumruy Pro' as const,
         fontSize: 38,
         color: '#F8FAFC',
         secondaryColor: '#00E0E8',
@@ -175,6 +212,9 @@ function useTranslatorBridge() {
 /** Left sidebar drawer for the integrated AI Khmer Translator inside Editor. */
 export function TranslatorSidebar() {
   useTranslatorBridge();
+  useLanguage((s) => s.language); // redraw when the language changes
+  useEffect(() => { void useAiStore.getState().refresh(); }, []);
+  const glossary = useProjectStore(s=>s.glossary);
 
   const {
     video,
@@ -198,8 +238,9 @@ export function TranslatorSidebar() {
 
   const timelineClips = useTimelineStore((s) => s.clips);
   const selectedClipId = useTimelineStore((s) => s.selectedClipId);
-  const [showApiKey, setShowApiKey] = useState(false);
   const [ffmpegInfo, setFfmpegInfo] = useState<{ installed: boolean; version?: string }>({ installed: false });
+  const pipeline = useAutoPipeline();
+  const cancelTranslate = useRef(false);
 
   const selectedTimelineVideo = useMemo(
     () => timelineClips.find((c) => c.id === selectedClipId && c.type === 'video' && isLocalPath(c.src)),
@@ -333,26 +374,78 @@ export function TranslatorSidebar() {
     }
   };
 
+  /** Gemini runs in the Python worker with the custom prompt; the router falls back to the others. */
+  const translateSegments = async (targets: TranslatorSegment[]): Promise<{ canceled?: boolean; translatedCount?: number }> => {
+    await useAiStore.getState().refresh();
+    const { settings: ai, keys } = useAiStore.getState();
+    const chain = providerChain('translate', {
+      preferred: ai.translate,
+      allowCloudFallback: ai.allowCloudFallback,
+      hasGeminiKey: keys.gemini.saved,
+      aiKeys: savedAiKeys(keys),
+    });
+    let canceled = false;
+    cancelTranslate.current = false;
+    let failure = '';
+    const { value } = await runRoute(
+      chain,
+      async (provider) => {
+        // Say why the previous service was given up on, so a fallback is never silent.
+        if (failure) appendLog('WARN', `${failure} Trying ${PROVIDERS[provider].label}…`);
+        try {
+          if (provider === 'gemini') {
+            const res = await window.kdmv!.translatorRun<{ canceled?: boolean; translatedCount?: number }>('translate', {
+              segments: targets,
+              model: settings.geminiModel,
+              batchSize: settings.batchSize,
+              styleNote: translationNote(),
+              glossary,
+            });
+            canceled = Boolean(res?.canceled);
+            return res;
+          }
+          // Sent in parts, so finished lines show up at once and Cancel can stop between parts.
+          const items = targets.map((s) => ({ id: String(s.index), text: s.originalText }));
+          let count = 0;
+          let firstError = '';
+          for (let from = 0; from < items.length && !cancelTranslate.current; from += 40) {
+            setProgress(Math.max(2, Math.round((from / items.length) * 100)), `Translating with ${PROVIDERS[provider].label}: ${from}/${items.length}…`);
+            const { done, errors } = await translateCaptions(
+              { items: items.slice(from, from + 40), sourceLang: 'auto', targetLang: 'km', geminiModel: settings.geminiModel, glossary },
+              undefined,
+              [provider]
+            );
+            useTranslatorStore.getState().applyTranslations([...done].map(([id, khmerText]) => ({ index: Number(id), khmerText })));
+            count += done.size;
+            firstError ||= errors.values().next().value ?? '';
+            // A whole part failing means the service is not answering; do not send it the rest.
+            if (!done.size) break;
+          }
+          canceled = cancelTranslate.current;
+          if (!count && !canceled) throw new Error(firstError || 'Translation failed.');
+          if (firstError) appendLog('WARN', `Translated ${count} of ${items.length} lines. ${firstError}`);
+          setProgress(canceled ? 0 : 100, canceled ? 'Cancelled' : `Translation complete (${count}/${items.length} segments)`);
+          return { translatedCount: count, canceled };
+        } catch (error) {
+          failure = `${PROVIDERS[provider].label}: ${(error as Error).message}`;
+          throw error;
+        }
+      },
+      () => canceled || cancelTranslate.current
+    );
+    return value;
+  };
+
   const handleTranslate = async () => {
     if (!segments.length) {
       appendLog('WARN', 'Transcribe audio or import SRT first.');
       return;
     }
-    if (!settings.geminiApiKey.trim()) {
-      appendLog('WARN', 'Enter your Gemini API key first.');
-      setActiveTab('translate');
-      return;
-    }
     if (!window.kdmv?.translatorRun) return;
     setBusyAction('translate');
-    setProgress(2, 'Translating with Gemini…');
+    setProgress(2, 'Translating…');
     try {
-      const res = await window.kdmv.translatorRun<{ canceled?: boolean; translatedCount?: number }>('translate', {
-        segments,
-        apiKey: settings.geminiApiKey,
-        model: settings.geminiModel,
-        batchSize: settings.batchSize,
-      });
+      const res = await translateSegments(segments);
       if (!res?.canceled && (res?.translatedCount ?? 0) > 0) {
         setActiveTab('dub');
       }
@@ -364,18 +457,49 @@ export function TranslatorSidebar() {
     }
   };
 
+  /** Lines VoxCPM2 cannot speak go to Edge TTS only when online fallback is allowed. */
+  const dubSegments = async (targets: TranslatorSegment[]): Promise<{ canceled?: boolean }> => {
+    const payload = (segments: TranslatorSegment[]) => ({
+      segments,
+      provider: settings.ttsProvider,
+      voice: settings.khmerVoice,
+      baseSpeed: settings.speechSpeed,
+      ...voxcpmPayloadFields(settings),
+    });
+    const run = (request: Record<string, unknown>) => window.kdmv!.translatorRun<{ canceled?: boolean }>('dub_all', request);
+    if (settings.ttsProvider !== 'voxcpm2') return run(payload(targets));
+
+    await useAiStore.getState().refresh();
+    const chain = providerChain('voiceover', {
+      preferred: 'voxcpm2_local',
+      allowCloudFallback: useAiStore.getState().settings.allowCloudFallback,
+    });
+    let canceled = false;
+    const items = targets.map((segment) => ({ id: String(segment.index), segment }));
+    const { errors } = await routeItems(chain, items, async (provider, left) => {
+      const segments = left.map((item) => item.segment);
+      // after a cancel nothing more is sent
+      if (canceled) return { done: new Map(left.map((item) => [item.id, true])) };
+      let request: Record<string, unknown> = payload(segments);
+      if (provider === 'edge_tts') {
+        appendLog('WARN', `VoxCPM2 failed for ${segments.length} line(s). Using Edge TTS (online fallback is on).`);
+        const voice = settings.khmerVoice === 'voxcpm2-female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
+        request = { segments, provider: 'edge_tts', voice, baseSpeed: settings.speechSpeed };
+      }
+      canceled = Boolean((await run(request))?.canceled);
+      const now = new Map(useTranslatorStore.getState().segments.map((s) => [String(s.index), s.status.toLowerCase()]));
+      return { done: new Map(left.filter((item) => canceled || now.get(item.id) !== 'error').map((item) => [item.id, true])) };
+    });
+    if (errors.size) appendLog('ERROR', `Voice generation failed for ${errors.size} line(s).`);
+    return { canceled };
+  };
+
   const handleDubSegments = async (targetSegments: TranslatorSegment[], label: string) => {
     if (!targetSegments.length || !window.kdmv?.translatorRun) return;
     setBusyAction('dub_all');
     setProgress(2, label);
     try {
-      await window.kdmv.translatorRun('dub_all', {
-        segments: targetSegments,
-        provider: settings.ttsProvider,
-        voice: settings.khmerVoice,
-        baseSpeed: settings.speechSpeed,
-        ...voxcpmPayloadFields(settings),
-      });
+      await dubSegments(targetSegments);
     } catch (err) {
       appendLog('ERROR', `Khmer voice generation failed: ${(err as Error).message}`);
       setProgress(0, 'TTS failed');
@@ -500,7 +624,8 @@ export function TranslatorSidebar() {
       startSec: Number(c.start.toFixed(3)),
       endSec: Number(c.end.toFixed(3)),
       originalText: c.secondaryText ? c.secondaryText : c.text,
-      khmerText: c.secondaryText ? c.text : '',
+      // A Khmer-only file is a finished translation, not source text waiting to be translated.
+      khmerText: c.secondaryText || /[\u1780-\u17FF]/.test(c.text) ? c.text : '',
       status: 'Imported',
       audioPath: null,
     }));
@@ -527,89 +652,59 @@ export function TranslatorSidebar() {
     if (res?.ok && res.filePath) appendLog('SUCCESS', `Exported SRT to '${res.filePath}'.`);
   };
 
-  const handleAutoAll = async () => {
-    if (!video || !window.kdmv?.translatorRun) {
-      appendLog('WARN', 'Import a video first before running the 1-Click Auto Pipeline.');
+  const handleAutoAll = async (onlyFailed = false) => {
+    if (!video || !window.kdmv?.transcribeKhmerKeepMix) {
+      appendLog('WARN', 'Import a video first. Auto Caption & Dubbing needs the desktop media services.');
       return;
     }
-    if (!settings.geminiApiKey.trim()) {
-      appendLog('WARN', 'Enter your Gemini API key in the Translate tab to run the 1-Click Auto Pipeline.');
-      setActiveTab('translate');
-      return;
-    }
+    await useAiStore.getState().refresh();
+    const appProvider = useAiStore.getState().settings.voiceover;
+    const local = settings.ttsProvider === 'voxcpm2';
+    const provider = local ? (appProvider === 'edge_tts' ? 'voxcpm2_local' : appProvider) : 'edge_tts';
+    const onTimeline = useTimelineStore.getState().clips.find((c) => c.type === 'video' && c.src === video.filePath);
+    const duration = video.durationSec || 10;
+    const options: PipelineRunOptions = {
+      qcAutoFix: true,
+      onlyFailed,
+      // a video that is not on the timeline is heard from its start
+      source: onTimeline ?? {
+        id: 'translator-source', trackId: '', type: 'video', src: video.filePath, name: video.fileName, startTime: 0,
+        duration, inPoint: 0, outPoint: duration, transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }, color: '#2b6570',
+      },
+      sourceLanguage: (settings.sourceLanguage || 'auto') as import('../types/captionsPipeline').AsrLanguageCode,
+      asrModel: settings.asrModel as import('../types/captionsPipeline').WhisperModelSize,
+      provider,
+      voiceId: provider === 'edge_tts' ? (settings.khmerVoice === 'voxcpm2-female' || settings.khmerVoice === 'km-KH-SreymomNeural' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural') : settings.khmerVoice,
+      speed: settings.speechSpeed,
+      // the panel's own ids, so editing a line here later replaces its caption instead of adding one
+      cueId: (index) => `vts-sub-${index}`,
+      onDetectedLanguage: setDetectedLanguage,
+    };
+    const follow = useAutoPipelineStore.subscribe((state) => {
+      const cues = state.cache[state.key] ?? [];
+      if (cues.length) setSegments(asSegments(cues));
+      const voiced = cues.filter((c) => c.wavPath).length;
+      const percent = PIPELINE_PERCENT[state.stage] + (state.stage === 'voicing' ? Math.round((45 * voiced) / Math.max(1, cues.length)) : 0);
+      setProgress(percent, state.paused ? 'Paused after the current step.' : state.message);
+    });
     setBusyAction('auto');
     try {
-      let currentSegs = useTranslatorStore.getState().segments;
-      if (!currentSegs.length) {
-        setProgress(5, 'Auto [1/4]: Transcribing speech with Whisper…');
-        const trRes = await window.kdmv.translatorRun<{
-          canceled?: boolean;
-          segments?: TranslatorSegment[];
-          detectedLanguage?: string;
-          extractedAudioPath?: string;
-        }>('transcribe', {
-          videoPath: video.filePath,
-          modelSize: settings.asrModel,
-          sourceLanguage: settings.sourceLanguage,
-        });
-        if (trRes?.canceled) return;
-        if (trRes.detectedLanguage) setDetectedLanguage(trRes.detectedLanguage);
-        if (trRes.extractedAudioPath) setExtractedAudioPath(trRes.extractedAudioPath);
-        if (trRes.segments?.length) {
-          setSegments(trRes.segments);
-          currentSegs = trRes.segments;
-        }
-      }
-      if (!currentSegs.length) {
-        appendLog('WARN', 'No speech segments detected to translate.');
-        return;
-      }
-
-      if (!currentSegs.some((s) => s.khmerText.trim())) {
-        setActiveTab('translate');
-        setProgress(35, 'Auto [2/4]: Translating to natural Khmer via Gemini…');
-        const gemRes = await window.kdmv.translatorRun<{ canceled?: boolean }>('translate', {
-          segments: currentSegs,
-          apiKey: settings.geminiApiKey,
-          model: settings.geminiModel,
-          batchSize: settings.batchSize,
-        });
-        if (gemRes?.canceled) return;
-        currentSegs = useTranslatorStore.getState().segments;
-      }
-
-      if (currentSegs.some((s) => s.khmerText.trim())) {
-        setActiveTab('dub');
-        setProgress(65, 'Auto [3/4]: Generating Khmer AI voice clips…');
-        const dubRes = await window.kdmv.translatorRun<{ canceled?: boolean }>('dub_all', {
-          segments: currentSegs,
-          provider: settings.ttsProvider,
-          voice: settings.khmerVoice,
-          baseSpeed: settings.speechSpeed,
-          ...voxcpmPayloadFields(settings),
-        });
-        if (dubRes?.canceled) return;
-      }
-
-      setProgress(90, 'Auto [4/4]: Applying Khmer dub & subtitles to Timeline…');
-      setBusyAction(null);
-      await handleApplyToTimeline();
-      setProgress(100, 'Auto Translate & Dub complete!');
-      appendLog('SUCCESS', '1-Click Auto Pipeline finished — Khmer dub & subtitles are on the Timeline!');
-    } catch (err) {
-      appendLog('ERROR', `Auto pipeline failed: ${(err as Error).message}`);
-      setProgress(0, 'Auto pipeline failed');
+      await (onlyFailed ? pipeline.retryFailed(options) : pipeline.start(options));
+      const done = useAutoPipelineStore.getState();
+      appendLog(done.stage === 'complete' ? 'SUCCESS' : done.stage === 'cancelled' ? 'WARN' : 'ERROR', done.message);
     } finally {
+      follow();
       setBusyAction(null);
     }
   };
 
   const handleCancel = async () => {
+    if (pipeline.running) return pipeline.cancel();
     if (!window.kdmv?.translatorCancel) return;
+    cancelTranslate.current = true;
     await window.kdmv.translatorCancel();
     setBusyAction(null);
   };
-
   const isBusy = Boolean(busyAction);
   const voices = VOICES_BY_PROVIDER[settings.ttsProvider] ?? VOICES_BY_PROVIDER.edge_tts;
 
@@ -619,7 +714,7 @@ export function TranslatorSidebar() {
       <div className="vts-media-pill">
         <div className="vts-media-pill-top">
           <div className="vts-media-title" title={video?.filePath ?? ''}>
-            {video ? video.fileName : 'No video selected'}
+            {video ? video.fileName : tr("No video selected")}
           </div>
           <div style={{ display: 'flex', gap: 4 }}>
             {selectedTimelineVideo && selectedTimelineVideo.src !== video?.filePath && (
@@ -629,11 +724,11 @@ export function TranslatorSidebar() {
                 disabled={isBusy}
                 title={`Load selected timeline clip: ${selectedTimelineVideo.name}`}
               >
-                Use Selected
+                {tr("Use Selected")}
               </button>
             )}
             <button className="vts-ghost-sm" onClick={() => void handleImportVideo()} disabled={isBusy}>
-              <Upload size={12} /> {video ? 'Change' : 'Import'}
+              <Upload size={12} /> {video ? tr("Change") : tr("Import")}
             </button>
           </div>
         </div>
@@ -646,43 +741,50 @@ export function TranslatorSidebar() {
               {detectedLanguage && <span className="vts-lang-badge">{detectedLanguage.toUpperCase()}</span>}
             </>
           ) : (
-            <span className="muted">Import a video or add one to timeline</span>
+            <span className="muted">{tr("Import a video or add one to timeline")}</span>
           )}
           <button
             type="button"
             className={`ed-ff-badge ${ffmpegInfo.installed ? 'ok' : 'warn'}`}
             onClick={refreshFfmpeg}
-            title="Click to re-check FFmpeg"
+            title={tr("Click to re-check FFmpeg")}
           >
-            {ffmpegInfo.installed ? `FFmpeg ${ffmpegInfo.version ?? ''}` : 'FFmpeg?'}
+            {ffmpegInfo.installed ? `FFmpeg ${ffmpegInfo.version ?? ''}` : tr("FFmpeg?")}
           </button>
         </div>
         <button
           className="ed-auto-pipeline-btn"
           onClick={() => void handleAutoAll()}
-          disabled={!hasVideo || isBusy}
-          title="Runs Transcribe → Gemini Khmer → Khmer Voice → Apply to Timeline in one click"
+          disabled={!hasVideo || isBusy || pipeline.running}
+          title={tr("Transcribes, translates with the project glossary, voices each cue, then inserts captions and VO atomically")}
         >
           {busyAction === 'auto' ? <Loader2 size={13} className="spin" /> : <Wand2 size={13} />}
-          {busyAction === 'auto' ? 'Running Auto Pipeline…' : '1-Click Auto Translate & Dub'}
+          {busyAction === 'auto' ? tr("Running Auto Caption & Dubbing…") : tr("Auto Caption & Dub")}
         </button>
+        {!pipeline.running && pipeline.failedCount > 0 && (
+          <button className="vts-btn-secondary" disabled={!hasVideo || isBusy} onClick={() => void handleAutoAll(true)}>
+            {tr("Retry Failed (")}{pipeline.failedCount})
+          </button>
+        )}
       </div>
 
       {/* Progress / Cancel strip */}
       {(isBusy || progress > 0) && (
         <div className="ed-tr-progress">
           <div className="ed-tr-progress-row">
-            <span>{statusMessage}</span>
+            <span>{trMessage(statusMessage)}</span>
             <b>{progress}%</b>
           </div>
           <div className="vts-progress-track">
             <div className="vts-progress-fill" style={{ width: `${progress}%` }} />
           </div>
           {isBusy && (
-            <button className="vts-btn-danger" style={{ margin: '6px 0 0' }} onClick={() => void handleCancel()}>
-              <Square size={12} /> Cancel Task
-            </button>
+            <div className="ed-tr-progress-actions">
+              {busyAction==='auto'&&<button className="vts-btn-secondary" onClick={pipeline.paused?pipeline.resume:pipeline.pause}>{pipeline.paused?tr("Resume"):tr("Pause")}</button>}
+              <button className="vts-btn-danger" onClick={() => void handleCancel()}><Square size={12} />{' '}{tr("Cancel Task")}</button>
+            </div>
           )}
+          {pipeline.cues.length>0&&(busyAction==='auto'||['failed','complete','cancelled'].includes(pipeline.stage))&&<div className="ed-auto-cue-status">{pipeline.cues.map((cue,index)=><div key={cue.cueId}><span>{index+1}. {cue.khmerText||cue.sourceText}</span><b className={cue.status==='failed'?'error':''}>{tr(cue.status)}{cue.error?`: ${cue.error}`:''}</b></div>)}</div>}
         </div>
       )}
 
@@ -690,9 +792,9 @@ export function TranslatorSidebar() {
       <div className="vts-tabs" role="tablist">
         {(
           [
-            { id: 'transcribe', label: 'Transcribe', icon: Mic },
-            { id: 'translate', label: 'Translate', icon: Languages },
-            { id: 'dub', label: 'Dub', icon: Sparkles },
+            { id: 'transcribe', label: tr("Transcribe"), icon: Mic },
+            { id: 'translate', label: tr("Translate"), icon: Languages },
+            { id: 'dub', label: tr("Dub"), icon: Sparkles },
           ] as Array<{ id: TranslatorTab; label: string; icon: React.ElementType }>
         ).map(({ id, label, icon: Icon }) => (
           <button
@@ -702,7 +804,7 @@ export function TranslatorSidebar() {
             className={`vts-tab ${activeTab === id ? 'active' : ''}`}
             onClick={() => setActiveTab(id)}
           >
-            <Icon size={13} /> {label}
+            <Icon size={13} /> {tr(label)}
           </button>
         ))}
       </div>
@@ -711,51 +813,51 @@ export function TranslatorSidebar() {
         {activeTab === 'transcribe' && (
           <div className="vts-stack">
             <div className="vts-card">
-              <h4>1. Whisper Speech-to-Text</h4>
+              <h4>{tr("1. Whisper Speech-to-Text")}</h4>
               <label className="vts-field">
-                <span>Model</span>
+                <span>{tr("Model")}</span>
                 <select
                   value={settings.asrModel}
                   onChange={(e) => patchSettings({ asrModel: e.target.value as 'tiny' | 'base' | 'small' | 'medium' })}
                   disabled={isBusy}
                 >
-                  <option value="tiny">tiny — Ultra Fast (~6×)</option>
-                  <option value="base">base — Fast (~3×)</option>
-                  <option value="small">small — Balanced</option>
-                  <option value="medium">medium — Highest Accuracy</option>
+                  <option value="tiny">{tr("tiny — Ultra Fast (~6×)")}</option>
+                  <option value="base">{tr("base — Fast (~3×)")}</option>
+                  <option value="small">{tr("small — Balanced")}</option>
+                  <option value="medium">{tr("medium — Highest Accuracy")}</option>
                 </select>
               </label>
               <label className="vts-field">
-                <span>Language</span>
+                <span>{tr("Language")}</span>
                 <select
                   value={settings.sourceLanguage}
                   onChange={(e) => patchSettings({ sourceLanguage: e.target.value })}
                   disabled={isBusy}
                 >
-                  <option value="auto">Auto-detect</option>
-                  <option value="en">English</option>
-                  <option value="zh">Chinese</option>
-                  <option value="th">Thai</option>
-                  <option value="vi">Vietnamese</option>
-                  <option value="ja">Japanese</option>
-                  <option value="ko">Korean</option>
-                  <option value="km">Khmer</option>
+                  <option value="auto">{tr("Auto-detect")}</option>
+                  <option value="en">{tr("English")}</option>
+                  <option value="zh">{tr("Chinese")}</option>
+                  <option value="th">{tr("Thai")}</option>
+                  <option value="vi">{tr("Vietnamese")}</option>
+                  <option value="ja">{tr("Japanese")}</option>
+                  <option value="ko">{tr("Korean")}</option>
+                  <option value="km">{tr("Khmer")}</option>
                 </select>
               </label>
               <button className="vts-btn-primary" onClick={() => void handleTranscribe()} disabled={!hasVideo || isBusy}>
                 {busyAction === 'transcribe' ? <Loader2 size={14} className="spin" /> : <Mic size={14} />}
-                {busyAction === 'transcribe' ? 'Transcribing…' : 'Transcribe Audio'}
+                {busyAction === 'transcribe' ? tr("Transcribing…") : tr("Transcribe Audio")}
               </button>
             </div>
 
             <div className="vts-card">
-              <h4>SRT Subtitles</h4>
+              <h4>{tr("SRT Subtitles")}</h4>
               <div className="vts-row-2">
                 <button className="vts-btn-secondary" onClick={() => void handleImportSrt()} disabled={isBusy}>
-                  <FileUp size={13} /> Import
+                  <FileUp size={13} />{' '}{tr("Import")}
                 </button>
                 <button className="vts-btn-secondary" onClick={() => void handleExportSrt()} disabled={!segments.length || isBusy}>
-                  <FileDown size={13} /> Export
+                  <FileDown size={13} />{' '}{tr("Export")}
                 </button>
               </div>
             </div>
@@ -765,37 +867,25 @@ export function TranslatorSidebar() {
         {activeTab === 'translate' && (
           <div className="vts-stack">
             <div className="vts-card">
-              <h4>2. Gemini Khmer Translation</h4>
-              <label className="vts-field">
-                <span>Gemini API Key</span>
-                <div className="vts-secret-row">
-                  <input
-                    type={showApiKey ? 'text' : 'password'}
-                    placeholder="AIza…"
-                    value={settings.geminiApiKey}
-                    onChange={(e) => patchSettings({ geminiApiKey: e.target.value })}
-                    disabled={isBusy}
-                  />
-                  <button type="button" className="vts-icon-sm" onClick={() => setShowApiKey((v) => !v)}>
-                    {showApiKey ? <EyeOff size={13} /> : <Eye size={13} />}
-                  </button>
-                </div>
-              </label>
-              <div className="vts-row-2">
+              <h4>{tr("2. AI Khmer Translation")}</h4>
+              <KeyField provider="gemini" label={tr("Gemini API Key")} disabled={isBusy} />
+              <div className="vts-row-2 vts-model-row">
                 <label className="vts-field">
-                  <span>Model</span>
+                  <span>{tr("Gemini model")}</span>
                   <select
                     value={settings.geminiModel}
                     onChange={(e) => patchSettings({ geminiModel: e.target.value })}
                     disabled={isBusy}
                   >
-                    <option value="gemini-2.5-flash">2.5-flash</option>
-                    <option value="gemini-2.5-pro">2.5-pro</option>
-                    <option value="gemini-2.0-flash">2.0-flash</option>
+                    {GEMINI_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label className="vts-field">
-                  <span>Batch</span>
+                  <span>{tr("Batch")}</span>
                   <input
                     type="number"
                     min={5}
@@ -808,10 +898,10 @@ export function TranslatorSidebar() {
               </div>
               <button className="vts-btn-primary" onClick={() => void handleTranslate()} disabled={!segments.length || isBusy}>
                 {busyAction === 'translate' ? <Loader2 size={14} className="spin" /> : <Languages size={14} />}
-                {busyAction === 'translate' ? 'Translating…' : 'Translate to Khmer'}
+                {busyAction === 'translate' ? tr("Translating…") : tr("Translate to Khmer")}
               </button>
-              <button className="vts-btn-secondary" onClick={() => void window.kdmv?.translatorOpenPrompt()}>
-                <FileText size={13} /> Edit prompts/translate.txt
+              <button className="vts-btn-secondary" title="prompts/translate.txt" onClick={() => void window.kdmv?.translatorOpenPrompt()}>
+                <FileText size={13} />{' '}{tr("Edit translation prompt")}
               </button>
             </div>
           </div>
@@ -820,9 +910,9 @@ export function TranslatorSidebar() {
         {activeTab === 'dub' && (
           <div className="vts-stack">
             <div className="vts-card">
-              <h4>3. Khmer AI Voice (TTS)</h4>
+              <h4>{tr("3. Khmer AI Voice (TTS)")}</h4>
               <label className="vts-field">
-                <span>Provider</span>
+                <span>{tr("Provider")}</span>
                 <select
                   value={settings.ttsProvider}
                   onChange={(e) => {
@@ -831,20 +921,20 @@ export function TranslatorSidebar() {
                   }}
                   disabled={isBusy}
                 >
-                  <option value="edge_tts">Edge TTS (Cloud Neural)</option>
-                  <option value="voxcpm2">VoxCPM2 (Local AI + Clone)</option>
-                  <option value="gtts">gTTS (Google)</option>
+                  <option value="edge_tts">{tr("Edge TTS (Cloud Neural)")}</option>
+                  <option value="voxcpm2">{tr("VoxCPM2 (Local AI + Clone)")}</option>
+                  <option value="gtts">{tr("gTTS (Google)")}</option>
                 </select>
               </label>
               <label className="vts-field">
-                <span>Voice</span>
+                <span>{tr("Voice")}</span>
                 <select
                   value={settings.khmerVoice}
                   onChange={(e) => patchSettings({ khmerVoice: e.target.value })}
                   disabled={isBusy}
                 >
                   {voices.map((v) => (
-                    <option key={v.id} value={v.id}>{v.label}</option>
+                    <option key={v.id} value={v.id}>{tr(v.label)}</option>
                   ))}
                 </select>
               </label>
@@ -852,7 +942,7 @@ export function TranslatorSidebar() {
               {settings.ttsProvider === 'voxcpm2' && (
                 <>
                   <label className="vts-field">
-                    <span>Model ID or Local Folder</span>
+                    <span>{tr("Model ID or Local Folder")}</span>
                     <input
                       type="text"
                       placeholder="openbmb/VoxCPM2"
@@ -863,20 +953,20 @@ export function TranslatorSidebar() {
                   </label>
                   <div className="vts-row-2">
                     <label className="vts-field">
-                      <span>Device</span>
+                      <span>{tr("Device")}</span>
                       <select
                         value={settings.voxcpmDevice}
                         onChange={(e) => patchSettings({ voxcpmDevice: e.target.value as 'auto' | 'mps' | 'cuda' | 'cpu' })}
                         disabled={isBusy}
                       >
-                        <option value="auto">Auto</option>
-                        <option value="mps">MPS (Mac)</option>
-                        <option value="cuda">CUDA (GPU)</option>
-                        <option value="cpu">CPU</option>
+                        <option value="auto">{tr("Auto")}</option>
+                        <option value="mps">{tr("MPS (Mac)")}</option>
+                        <option value="cuda">{tr("CUDA (GPU)")}</option>
+                        <option value="cpu">{tr("CPU")}</option>
                       </select>
                     </label>
                     <label className="vts-field">
-                      <span>Steps ({settings.voxcpmSteps})</span>
+                      <span>{tr("Steps (")}{settings.voxcpmSteps})</span>
                       <input
                         type="number"
                         min={4}
@@ -888,21 +978,21 @@ export function TranslatorSidebar() {
                     </label>
                   </div>
                   <label className="vts-field">
-                    <span>Voice Design Style (optional)</span>
+                    <span>{tr("Voice Design Style (optional)")}</span>
                     <input
                       type="text"
-                      placeholder="e.g. Warm friendly narrator"
+                      placeholder={tr("e.g. Warm friendly narrator")}
                       value={settings.voxcpmStylePrompt}
                       onChange={(e) => patchSettings({ voxcpmStylePrompt: e.target.value })}
                       disabled={isBusy}
                     />
                   </label>
                   <label className="vts-field">
-                    <span>Reference Voice Clone (optional)</span>
+                    <span>{tr("Reference Voice Clone (optional)")}</span>
                     <div className="vts-secret-row">
                       <input
                         type="text"
-                        placeholder="Pick .wav / .mp3 clip…"
+                        placeholder={tr("Pick .wav / .mp3 clip…")}
                         value={settings.voxcpmRefWav}
                         onChange={(e) => patchSettings({ voxcpmRefWav: e.target.value })}
                         disabled={isBusy}
@@ -916,7 +1006,7 @@ export function TranslatorSidebar() {
                           if (picked) patchSettings({ voxcpmRefWav: picked });
                         }}
                       >
-                        Browse
+                        {tr("Browse")}
                       </button>
                       {settings.voxcpmRefWav && (
                         <button
@@ -924,7 +1014,7 @@ export function TranslatorSidebar() {
                           className="vts-ghost-sm"
                           disabled={isBusy}
                           onClick={() => patchSettings({ voxcpmRefWav: '' })}
-                          title="Clear reference audio"
+                          title={tr("Clear reference audio")}
                         >
                           ×
                         </button>
@@ -932,10 +1022,10 @@ export function TranslatorSidebar() {
                     </div>
                   </label>
                   <label className="vts-field">
-                    <span>Custom Python Path (optional)</span>
+                    <span>{tr("Custom Python Path (optional)")}</span>
                     <input
                       type="text"
-                      placeholder="Default .venv (or path to py3.11 voxcpm env)"
+                      placeholder={tr("Default .venv (or path to py3.11 voxcpm env)")}
                       value={settings.voxcpmPythonPath}
                       onChange={(e) => patchSettings({ voxcpmPythonPath: e.target.value })}
                       disabled={isBusy}
@@ -945,7 +1035,7 @@ export function TranslatorSidebar() {
               )}
               <label className="vts-field">
                 <div className="vts-label-row">
-                  <span>Speed</span>
+                  <span>{tr("Speed")}</span>
                   <b>{settings.speechSpeed.toFixed(2)}×</b>
                 </div>
                 <input
@@ -964,7 +1054,7 @@ export function TranslatorSidebar() {
                 disabled={!hasTranslated || isBusy}
               >
                 {busyAction === 'dub_all' ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
-                {busyAction === 'dub_all' ? 'Generating…' : 'Generate Khmer Voice'}
+                {busyAction === 'dub_all' ? tr("Generating…") : tr("Generate Khmer Voice")}
               </button>
               {hasDubbed && redubNeededSegments.length > 0 && (
                 <button
@@ -972,17 +1062,17 @@ export function TranslatorSidebar() {
                   onClick={() => void handleDubSegments(redubNeededSegments, `Re-dubbing ${redubNeededSegments.length} line(s)…`)}
                   disabled={isBusy}
                 >
-                  <RefreshCw size={13} /> Re-dub Needed ({redubNeededSegments.length})
+                  <RefreshCw size={13} />{' '}{tr("Re-dub Needed (")}{redubNeededSegments.length})
                 </button>
               )}
             </div>
 
             <div className="vts-card">
-              <h4>4. Mix &amp; Output</h4>
+              <h4>{tr("4. Mix & Output")}</h4>
               <label className="vts-field">
                 <div className="vts-label-row">
-                  <span>Original Audio</span>
-                  <b>{settings.muteOriginalAudio ? 'Muted' : `${Math.round(settings.bgAudioVolume * 100)}%`}</b>
+                  <span>{tr("Original Audio")}</span>
+                  <b>{settings.muteOriginalAudio ? tr("Muted") : `${Math.round(settings.bgAudioVolume * 100)}%`}</b>
                 </div>
                 <input
                   type="range"
@@ -1001,7 +1091,7 @@ export function TranslatorSidebar() {
                   onChange={(e) => patchSettings({ muteOriginalAudio: e.target.checked })}
                   disabled={isBusy}
                 />
-                <span>Mute original audio</span>
+                <span>{tr("Mute original audio")}</span>
               </label>
               <label className="vts-check">
                 <input
@@ -1010,14 +1100,14 @@ export function TranslatorSidebar() {
                   onChange={(e) => patchSettings({ burnSubtitles: e.target.checked })}
                   disabled={isBusy}
                 />
-                <span>Burn-in Khmer subtitles</span>
+                <span>{tr("Burn-in Khmer subtitles")}</span>
               </label>
-              <button className="vts-btn-secondary" onClick={() => void handleApplyToTimeline()} disabled={!hasVideo || isBusy}>
-                <Clapperboard size={13} /> Apply Dub &amp; Subs to Timeline
+              <button className="vts-btn-secondary" title={tr("Add the dubbed voice and subtitles to the timeline")} onClick={() => void handleApplyToTimeline()} disabled={!hasVideo || isBusy}>
+                <Clapperboard size={13} />{' '}{tr("Apply to Timeline")}
               </button>
               <button className="vts-btn-export" onClick={() => void handleExportMp4()} disabled={!hasVideo || !hasDubbed || isBusy}>
                 {busyAction === 'export' ? <Loader2 size={14} className="spin" /> : <Download size={14} />}
-                {busyAction === 'export' ? 'Exporting…' : 'Export Dubbed MP4'}
+                {busyAction === 'export' ? tr("Exporting…") : tr("Export Dubbed MP4")}
               </button>
             </div>
           </div>
@@ -1029,6 +1119,7 @@ export function TranslatorSidebar() {
 
 /** Right inspector panel showing filterable Khmer segments & collapsible logs inside the Editor. */
 export function TranslatorSegmentsInspector() {
+  useLanguage((s) => s.language);
   const {
     segments,
     selectedIndex,
@@ -1136,16 +1227,16 @@ export function TranslatorSegmentsInspector() {
     <aside className="inspector ed-tr-inspector">
       <div className="vts-seg-header">
         <div className="vts-seg-title-row">
-          <h3>Khmer Segments</h3>
+          <h3>{tr("Khmer Segments")}</h3>
           <div className="vts-seg-title-actions">
             <span className="vts-count-pill">{segments.length}</span>
             <button
               className="vts-ghost-sm"
               onClick={() => addManualSegment(useTimelineStore.getState().playheadTime)}
               disabled={isBusy}
-              title="Add segment at current playhead"
+              title={tr("Add segment at current playhead")}
             >
-              <Plus size={12} /> Add
+              <Plus size={12} />{' '}{tr("Add")}
             </button>
           </div>
         </div>
@@ -1153,7 +1244,7 @@ export function TranslatorSegmentsInspector() {
           <Search size={13} />
           <input
             type="text"
-            placeholder="Search original or Khmer…"
+            placeholder={tr("Search original or Khmer…")}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
           />
@@ -1161,10 +1252,10 @@ export function TranslatorSegmentsInspector() {
         <div className="vts-filter-chips">
           {(
             [
-              { id: 'all', label: `All (${counts.all})` },
-              { id: 'ok', label: `OK (${counts.ok})` },
-              { id: 'overflow', label: `Over (${counts.overflow})` },
-              { id: 'error', label: `Err (${counts.error})` },
+              { id: 'all', label: `${tr('All')} (${counts.all})` },
+              { id: 'ok', label: `${tr('OK')} (${counts.ok})` },
+              { id: 'overflow', label: `${tr('Over')} (${counts.overflow})` },
+              { id: 'error', label: `${tr('Err')} (${counts.error})` },
             ] as Array<{ id: StatusFilter; label: string }>
           ).map((chip) => (
             <button
@@ -1183,8 +1274,8 @@ export function TranslatorSegmentsInspector() {
         {filteredSegments.length === 0 ? (
           <div className="vts-empty-table">
             {segments.length === 0
-              ? 'No segments yet. Click Transcribe Audio or Import SRT on the left.'
-              : 'No segments match this filter.'}
+              ? tr("No segments yet. Click Transcribe Audio or Import SRT on the left.")
+              : tr("No segments match this filter.")}
           </div>
         ) : (
           filteredSegments.map((seg) => {
@@ -1209,7 +1300,7 @@ export function TranslatorSegmentsInspector() {
                       step={0.1}
                       min={0}
                       className="ed-time-input"
-                      title="Start time (seconds)"
+                      title={tr("Start time (seconds)")}
                       value={Number(seg.startSec.toFixed(2))}
                       onChange={(e) => {
                         updateSegmentTime(seg.index, Number(e.target.value) || 0, seg.endSec);
@@ -1222,7 +1313,7 @@ export function TranslatorSegmentsInspector() {
                       step={0.1}
                       min={0.1}
                       className="ed-time-input"
-                      title="End time (seconds)"
+                      title={tr("End time (seconds)")}
                       value={Number(seg.endSec.toFixed(2))}
                       onChange={(e) => {
                         updateSegmentTime(seg.index, seg.startSec, Number(e.target.value) || seg.startSec + 0.5);
@@ -1230,14 +1321,14 @@ export function TranslatorSegmentsInspector() {
                       }}
                     />
                   </div>
-                  <span className={`vts-status-tag ${bucket}`}>{seg.status}</span>
+                  <span className={`vts-status-tag ${bucket}`}>{tr(seg.status)}</span>
                   {seg.appliedSpeed && seg.appliedSpeed > 1.01 && (
                     <span className="vts-speed-note">{seg.appliedSpeed.toFixed(2)}×</span>
                   )}
                   <div className="vts-row-actions" style={{ marginLeft: 'auto' }}>
                     <button
                       className="vts-row-play"
-                      title="Preview Khmer voice"
+                      title={tr("Preview Khmer voice")}
                       disabled={!seg.khmerText.trim() || isPreviewLoading}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1248,7 +1339,7 @@ export function TranslatorSegmentsInspector() {
                     </button>
                     <button
                       className="vts-row-del"
-                      title="Delete segment"
+                      title={tr("Delete segment")}
                       disabled={isBusy}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -1264,7 +1355,7 @@ export function TranslatorSegmentsInspector() {
                 <textarea
                   className="vts-orig-input"
                   rows={1}
-                  placeholder="Original speech…"
+                  placeholder={tr("Original speech…")}
                   value={seg.originalText}
                   onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
@@ -1275,7 +1366,7 @@ export function TranslatorSegmentsInspector() {
                 <textarea
                   className="vts-khmer-input khmer-text"
                   rows={2}
-                  placeholder="Khmer translation…"
+                  placeholder={tr("Khmer translation…")}
                   value={seg.khmerText}
                   onClick={(e) => e.stopPropagation()}
                   onChange={(e) => {
@@ -1292,12 +1383,12 @@ export function TranslatorSegmentsInspector() {
       {/* Collapsible Activity Log Drawer at bottom of Inspector */}
       <div className={`ed-tr-logs ${logsCollapsed ? 'collapsed' : ''}`}>
         <div className="ed-tr-logs-head">
-          <span>Activity Logs ({logs.length})</span>
+          <span>{tr("Activity Logs (")}{logs.length})</span>
           <div style={{ display: 'flex', gap: 4 }}>
             <button className="vts-ghost-sm" onClick={toggleLogsCollapsed}>
               {logsCollapsed ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
             </button>
-            <button className="vts-ghost-sm" onClick={clearLogs} title="Clear logs">
+            <button className="vts-ghost-sm" onClick={clearLogs} title={tr("Clear logs")}>
               <Trash2 size={11} />
             </button>
           </div>
@@ -1308,7 +1399,7 @@ export function TranslatorSegmentsInspector() {
               <div key={entry.id} className="vts-log-line">
                 <span className="vts-log-ts">[{entry.time}]</span>{' '}
                 <span className={`vts-log-lvl ${entry.level.toLowerCase()}`}>[{entry.level}]</span>{' '}
-                <span className="vts-log-msg">{entry.message}</span>
+                <span className="vts-log-msg">{trMessage(entry.message)}</span>
               </div>
             ))}
           </div>

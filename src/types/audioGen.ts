@@ -1,9 +1,21 @@
 import type { AudioRole } from '../utils/audioRoleBadge';
 import type { CaptionWord } from './editor';
+import type { CapabilityRoute, ProviderOverride } from './aiRouter';
 
 export type AudioGenMode = 'tts' | 'subtitles' | 'music' | 'sfx';
 
 export type TtsLanguage = 'km' | 'en' | 'th' | 'vi' | 'zh' | 'ja' | 'ko' | 'fr';
+export type TtsProviderId = 'edge_tts' | 'voxcpm2_local' | 'voxcpm2_remote';
+export interface VoiceProfile { provider: TtsProviderId; voiceId?: string; mode?: 'preset'|'design'|'clone'; designPrompt?: string; referenceAudioPath?: string; referenceTranscript?: string; }
+/** Backward-compatible name used by existing speaker-profile flows. */
+export type SpeakerVoiceProfile = VoiceProfile;
+export type TtsErrorCode = 'MODEL_MISSING'|'VRAM_INSUFFICIENT'|'WORKER_CRASHED'|'TIMEOUT'|'CANCELLED'|'REMOTE_UNAVAILABLE'|'UNKNOWN';
+export interface TtsSynthesizeRequest {
+  text: string; language?: TtsLanguage; voiceId?: string; provider: TtsProviderId; speed?: number; pitchSemitones?: number;
+  voiceProfile?: VoiceProfile; targetDurationMs?: number; fitMode?: 'pad-silence'|'trim-soft'|'tempo-stretch'; timeoutMs?: number;
+  route?: CapabilityRoute;
+}
+export interface TtsSynthesizeResult { ok:boolean; filePath?:string; durationSec?:number; sampleRate?:number; provider?:TtsProviderId; device?:string; error?:string; errorCode?:TtsErrorCode; }
 
 export interface TtsVoiceOption {
   id: string;
@@ -54,6 +66,8 @@ export interface TtsGenRequest {
   speed: number; // 0.5..2.0
   pitchSemitones: number; // -12..+12
   autoInsertCaptions?: boolean;
+  provider?: TtsProviderId;
+  voiceProfile?: SpeakerVoiceProfile;
 }
 
 export interface MusicOrSfxGenRequest {
@@ -85,10 +99,17 @@ export interface SubtitleTtsItem {
   language: TtsLanguage;
   speed: number;
   pitchSemitones: number;
+  provider?: TtsProviderId;
+  voiceProfile?: SpeakerVoiceProfile;
+  targetDurationMs?: number;
+  fitMode?: 'pad-silence'|'trim-soft'|'tempo-stretch';
 }
 
 export interface SubtitleTtsBatchRequest {
+  requestId?: string;
   items: SubtitleTtsItem[];
+  route?: CapabilityRoute;
+  projectCacheId?: string;
 }
 
 export interface SubtitleTtsItemResult {
@@ -116,12 +137,27 @@ export interface TranslateSubtitlesRequest {
   items: Array<{ id: string; text: string }>;
   sourceLang: string; // 'auto', 'km', 'en', etc.
   targetLang: string; // 'en', 'km', 'th', etc.
+  /** Filled in by the main process; the interface never has the key. */
   geminiApiKey?: string;
   geminiModel?: string;
+  /** Use only this service. Without it, Gemini is tried when there is a key, then Google Translate. */
+  provider?: 'gemini' | 'google' | 'openai' | 'anthropic' | 'openrouter';
+  glossary?: Array<{source:string;translation:string}>;
+  /** Main-process-only routing credentials and settings. Never sent by renderer code. */
+  route?: CapabilityRoute;
+  providerCredentials?: Record<string,string>;
+  providerOverrides?: Record<string,ProviderOverride>;
+  /** Added by the main process from Settings. */
+  translation?: { tone: 'natural' | 'formal' | 'casual'; instructions: string };
+  requestId?: string;
+  /** Injected by Electron main. */
+  signal?: AbortSignal;
 }
 
 export interface TranslateSubtitlesResult {
   ok: boolean;
   items: Array<{ id: string; translated: string }>;
+  /** Lines that kept their original text because they could not be translated. */
+  failedIds?: string[];
   error?: string;
 }

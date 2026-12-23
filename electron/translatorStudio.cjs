@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const tools = require('./tools.cjs');
 const { getDeviceProfile } = require('./deviceProfile.cjs');
+const { redact } = require('./redact.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const activeJobs = new Map();
@@ -17,18 +18,26 @@ function configPath(userDataDir) {
 function loadConfig(userDataDir) {
   try {
     const raw = fs.readFileSync(configPath(userDataDir), 'utf8');
-    return JSON.parse(raw);
+    // API keys live in encrypted storage and never reach the interface
+    const { geminiApiKey, ...config } = JSON.parse(raw);
+    return config;
   } catch {
     return {};
   }
 }
 
 function saveConfig(userDataDir, patch) {
-  const prev = loadConfig(userDataDir);
-  const next = { ...prev, ...patch };
+  let prev = {};
+  try {
+    prev = JSON.parse(fs.readFileSync(configPath(userDataDir), 'utf8'));
+  } catch {}
+  // a key still in the file is left for the encrypted-storage migration to move
+  const { geminiApiKey: _ignoredKey, ...changes } = patch ?? {};
+  const next = { ...prev, ...changes };
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(configPath(userDataDir), JSON.stringify(next, null, 2), 'utf8');
-  return next;
+  const { geminiApiKey: _keptKey, ...visible } = next;
+  return visible;
 }
 
 async function pickVideo(win) {
@@ -113,7 +122,7 @@ function cancelAllJobs() {
   for (const [id] of activeJobs) cancelJob(id);
 }
 
-function runAction(sender, userDataDir, action, payload = {}) {
+function runAction(sender, userDataDir, action, payload = {}, ai) {
   const senderId = sender.id;
   // Allow fast probe/tts_preview alongside or sequentially, cancel overlapping long jobs cleanly
   const isLongJob = ['transcribe', 'translate', 'dub_all', 'export', 'mix_audio'].includes(action);
@@ -127,8 +136,13 @@ function runAction(sender, userDataDir, action, payload = {}) {
     const payloadFile = path.join(tmpDir, `req_${action}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`);
 
     const device = getDeviceProfile();
+    // the key goes to the worker in its environment, not in the request file on disk
+    const { apiKey: _ignored, ...request } = payload;
+    const gemini = action === 'translate' ? ai?.getSettings().providers.gemini : undefined;
+    const geminiKey = action === 'translate' ? ai?.getKey('gemini') : '';
     const enrichedPayload = {
-      ...payload,
+      ...request,
+      ...(gemini ? { timeoutSec: gemini.timeoutSec, maxRetries: gemini.retries } : {}),
       ffmpegBinary: tools.ffmpegBinary(),
       workDir: path.join(userDataDir, 'translator-work'),
       fontsDir: path.join(ROOT, 'public', 'fonts'),
@@ -145,7 +159,7 @@ function runAction(sender, userDataDir, action, payload = {}) {
     const script = tools.script('translator_worker.py');
     const proc = spawn(python, [script, '--action', action, '--payload', payloadFile], {
       cwd: ROOT,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', ...(geminiKey ? { KDMV_GEMINI_API_KEY: geminiKey } : {}) },
       windowsHide: true,
     });
 
@@ -159,7 +173,7 @@ function runAction(sender, userDataDir, action, payload = {}) {
 
     const sendEvent = (evt) => {
       if (!sender.isDestroyed()) {
-        sender.send('translator:event', { action, ...evt });
+        sender.send('translator:event', { action, ...evt, ...(typeof evt.message === 'string' ? { message: redact(evt.message) } : {}) });
       }
     };
 
@@ -207,11 +221,11 @@ function runAction(sender, userDataDir, action, payload = {}) {
         return resolve({ canceled: true });
       }
       if (workerError) {
-        return reject(new Error(workerError));
+        return reject(new Error(redact(workerError)));
       }
       if (code !== 0) {
         const tail = stderrBuf.trim().split('\n').slice(-4).join(' ');
-        return reject(new Error(tail || `Translator worker exited with code ${code}`));
+        return reject(new Error(redact(tail) || `Translator worker exited with code ${code}`));
       }
       resolve(resultData ?? { ok: true });
     });

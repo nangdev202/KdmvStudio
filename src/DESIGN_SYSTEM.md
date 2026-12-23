@@ -18,7 +18,10 @@ All components, panels, tracks, and modals MUST follow these tokens and reuse th
 - **Effect / Overlay Clip Header:** `#6B3FA0`
 
 ## 2. Typography & Density
-- **UI Font Family:** `Inter, "Kantumruy Pro", sans-serif` (supports English & Khmer UI/subtitles)
+- **UI Font Family:** `var(--font-ui)` = `"Kantumruy Khmer", Inter, sans-serif`. All Khmer text uses Kantumruy Pro, bundled in `public/fonts` (SIL OFL); "Kantumruy Khmer" is the same files limited to Khmer letters.
+- **Titles:** `--text-title` 24px, `--text-display` 30px. Dense controls keep the desktop sizes below.
+- **Khmer text:** line-height at least `1.55`; never break or truncate inside a syllable (`KHMER_CLUSTER` in `utils/khmerCaptions.ts`).
+- **Caption burn-in:** a Khmer font with no file available is replaced by Kantumruy Pro (`withAvailableFonts`).
 - **Numeric / Timecode Font:** Monospace with `tabular-nums` so numbers never jitter during playback
 - **Base Desktop Density:** `12px`–`13px` labels; compact `28px`–`32px` control heights for inspector inputs and toolbar buttons
 

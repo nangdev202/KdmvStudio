@@ -1,7 +1,8 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RotateCw } from 'lucide-react';
 import { useTimelineStore } from '../store/useTimelineStore';
-import type { MaskConfig, TimelineClipState } from '../types/editor';
+import type { TimelineClipState } from '../types/editor';
+import { hasMask } from '../../electron/compositing';
 import { AudioMedia, VisualMedia } from './preview/MediaLayer';
 import { isMediaSource } from '../utils/media';
 import { evaluateKeyframes } from '../types/timeline';
@@ -11,6 +12,10 @@ import { incoming } from '../utils/transitions';
 import { MaskGizmoOverlay } from './preview/MaskGizmoOverlay';
 import { CaptionText } from './preview/CaptionText';
 import { SafeZone } from './preview/SafeZone';
+import { LutOverlay } from './preview/LutOverlay';
+import { PreviewScopes } from './preview/PreviewScopes';
+import { loadLut } from '../utils/lutCache';
+import { mixLut, sampleLut } from '../utils/cubeLut';
 
 type Gesture = { id: string; mode: 'move' | 'resize' | 'rotate'; sx: number; sy: number; x: number; y: number; scale: number; rotation: number };
 
@@ -27,38 +32,6 @@ const FILTER_CSS: Record<string, string> = {
   Cool: 'hue-rotate(-12deg) saturate(1.1) brightness(1.03)',
   Sunset: 'sepia(.4) saturate(1.6) hue-rotate(-12deg)',
 };
-
-function buildMaskClipPath(mask?: MaskConfig): string {
-  if (!mask || mask.shape === 'none') return 'none';
-  const cx = Math.max(0, Math.min(100, 50 + (mask.x ?? 0) / 10));
-  const cy = Math.max(0, Math.min(100, 50 + (mask.y ?? 0) / 10));
-  const sc = Math.max(0.1, Math.min(3, mask.scale ?? 1));
-  switch (mask.shape) {
-    case 'circle':
-      return `circle(${(42 * sc).toFixed(1)}% at ${cx.toFixed(1)}% ${cy.toFixed(1)}%)`;
-    case 'rectangle': {
-      const rx = Math.min(48, 38 * sc);
-      const ry = Math.min(48, 36 * sc);
-      const top = Math.max(0, cy - ry);
-      const bottom = Math.max(0, 100 - (cy + ry));
-      const left = Math.max(0, cx - rx);
-      const right = Math.max(0, 100 - (cx + rx));
-      return `inset(${top.toFixed(1)}% ${right.toFixed(1)}% ${bottom.toFixed(1)}% ${left.toFixed(1)}% round 6px)`;
-    }
-    case 'linear': {
-      const cut = Math.max(5, Math.min(95, cy));
-      return mask.invert ? `inset(${cut.toFixed(1)}% 0 0 0)` : `inset(0 0 ${(100 - cut).toFixed(1)}% 0)`;
-    }
-    case 'mirror': {
-      const half = Math.max(5, Math.min(48, 25 * sc));
-      return `inset(${Math.max(0, cy - half).toFixed(1)}% 0 ${Math.max(0, 100 - cy - half).toFixed(1)}% 0)`;
-    }
-    case 'heart':
-      return 'path("M 50 90 C 5 60 5 25 25 15 C 38 9 48 19 50 28 C 52 19 62 9 75 15 C 95 25 95 60 50 90")';
-    default:
-      return 'none';
-  }
-}
 
 export function PreviewCanvas({
   currentTime,
@@ -91,6 +64,27 @@ export function PreviewCanvas({
     transform: `translate(${adjust.x / 10.8}cqmin,${adjust.y / 10.8}cqmin) scale(${adjust.scale})`,
     filter: adjust.filter || undefined,
   };
+
+  // adjustment layers grade every picture under them, and the black behind it
+  const layerLuts = current
+    .filter((c) => c.type === 'effect' && c.lut && !track(c.trackId)?.hidden)
+    .sort((a, b) => a.startTime - b.startTime)
+    .map((c) => c.lut!);
+  const layerLutKey = JSON.stringify(layerLuts.map((l) => [l.path, l.intensity]));
+  const [backdrop, setBackdrop] = useState('#000');
+  useEffect(() => {
+    let stale = false;
+    void (async () => {
+      let rgb: [number, number, number] = [0, 0, 0];
+      for (const [path, intensity] of JSON.parse(layerLutKey) as Array<[string, number]>) {
+        rgb = sampleLut(mixLut(await loadLut(path), intensity), rgb);
+      }
+      if (!stale) setBackdrop(`rgb(${rgb.map((v) => Math.round(v * 255)).join(',')})`);
+    })().catch(() => !stale && setBackdrop('#000'));
+    return () => {
+      stale = true;
+    };
+  }, [layerLutKey]);
 
   const heldIds = new Set(
     visible.flatMap((c) => {
@@ -190,7 +184,9 @@ export function PreviewCanvas({
     };
     const fx = buildPreviewEffectStyle(effectsOf(c), currentTime - c.startTime);
     const tr = transitionState(c);
-    const maskPath = tr.wipeClip ?? buildMaskClipPath(c.mask);
+    // masks and keys are drawn on the picture itself; only the wipe transition clips the layer
+    const maskPath = tr.wipeClip ?? 'none';
+    const mask = hasMask(c.mask) ? c.mask : undefined;
     const brightnessTotal = Math.max(0.1, (1 + a.exposure / 100 + (a.highlights + a.shadows) / 400) * tr.flashBoost);
 
     // Only apply CSS filter when actually non-default (prevents macOS GPU frame copy glitches)
@@ -201,9 +197,6 @@ export function PreviewCanvas({
     if (a.saturation !== 0) filterParts.push(`saturate(${1 + a.saturation / 100})`);
     if (a.contrast !== 0) filterParts.push(`contrast(${1 + a.contrast / 100})`);
     if (Math.abs(brightnessTotal - 1) > 0.005) filterParts.push(`brightness(${brightnessTotal})`);
-    if (key?.enabled) {
-      filterParts.push(`contrast(${1 + (key.similarity ?? 0.5) * 0.25}) brightness(${1 - (key.spillSuppression ?? 0) * 0.2})`);
-    }
     const filterStr = filterParts.length ? filterParts.join(' ') : undefined;
 
     return (
@@ -230,6 +223,9 @@ export function PreviewCanvas({
               muted={masterMuted || !!track(c.trackId)?.muted}
               playbackSpeed={playbackSpeed}
             />
+            {(c.lut || layerLuts.length > 0 || key?.enabled || mask) && (
+              <LutOverlay luts={[...(c.lut ? [c.lut] : []), ...layerLuts]} background={backdrop} active={isActive} cutout={{ key: key?.enabled ? key : undefined, mask, mirrored: c.mirror }} />
+            )}
             {!!c.adjustments?.vignette && <i className="vignette" style={{ opacity: c.adjustments.vignette / 100 }} />}
             <EffectOverlays overlays={fx.overlays} />
           </div>
@@ -268,7 +264,7 @@ export function PreviewCanvas({
           </div>
         )}
       </div>
-      <div className={`composite ${adjust ? 'has-effects' : ''}`} style={overall}>
+      <div className={`composite ${adjust ? 'has-effects' : ''}`} style={{ ...overall, background: layerLuts.length ? backdrop : undefined }}>
         {visualClips.map(renderLayer)}
         {adjust && <EffectOverlays overlays={adjust.overlays} />}
       </div>
@@ -285,6 +281,7 @@ export function PreviewCanvas({
       ))}
       <div className="watermark">KdmvStudio</div>
       <SafeZone ratio={ratio} />
+      <PreviewScopes />
       {selected && <MaskGizmoOverlay clipId={selected} />}
     </div>
   );

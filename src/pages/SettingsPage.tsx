@@ -1,3 +1,4 @@
+import { TranslationOptions, VoxCpmOptions, VoxCpmServerType } from '../components/AiVoiceOptions';
 import { OPEN_SETUP } from '../components/SetupScreen';
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -5,8 +6,6 @@ import {
   Check,
   Cpu,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   FolderOpen,
   HardDrive,
@@ -24,14 +23,21 @@ import { useSettingsStore, type ExportDefaults } from '../store/useSettingsStore
 import { useTranslatorStore } from '../store/useTranslatorStore';
 import { useEditorStore } from '../store/editorStore';
 import { useTimelineStore } from '../store/useTimelineStore';
+import { useT } from '../i18n';
+import { LanguageSwitch } from '../components/LanguageSwitch';
+import { useAiStore } from '../store/useAiStore';
+import { KeyField, TestButton, TestLocalVoxButton, Tuning, VoiceProviderSelect } from '../components/AiProviderControls';
+import { DEFAULT_GEMINI_MODEL, estimateTranslation, formatEstimate, GEMINI_MODELS } from '../utils/aiCost';
 import type { AspectRatio } from '../types/editor';
+import type { AiCapability, AiProvider } from '../types/aiRouter';
+import { MediaCacheManager } from '../components/MediaCacheManager';
 
 type SettingsSection = 'general' | 'captions' | 'translate' | 'voice' | 'export' | 'system';
 
 const SECTIONS: Array<{ id: SettingsSection; label: string; desc: string; icon: React.ElementType }> = [
   { id: 'general', label: 'General & Editor', desc: 'Canvas, timeline & autosave', icon: SlidersHorizontal },
   { id: 'captions', label: 'Whisper & Captions', desc: 'Speech-to-text & styling', icon: Captions },
-  { id: 'translate', label: 'Gemini Translation', desc: 'API key, model & prompt', icon: Languages },
+  { id: 'translate', label: 'AI Translation', desc: 'AI keys, tone & prompt', icon: Languages },
   { id: 'voice', label: 'Khmer Voice & VoxCPM2', desc: 'Edge TTS, local AI & mix', icon: Mic },
   { id: 'export', label: 'Export Defaults', desc: 'Resolution, FPS & quality', icon: Download },
   { id: 'system', label: 'System & Hardware', desc: 'GPU encoder, FFmpeg & cache', icon: HardDrive },
@@ -63,11 +69,12 @@ function ToggleRow({
   disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
+  const tr = useT();
   return (
     <div className="stg-row">
       <div className="stg-row-copy">
-        <b>{title}</b>
-        <span>{desc}</span>
+        <b>{tr(title)}</b>
+        <span>{tr(desc)}</span>
       </div>
       <button
         type="button"
@@ -110,6 +117,7 @@ function SegmentedPills<T extends string | number>({
 }
 
 export function SettingsPage() {
+  const tr = useT();
   const settings = useSettingsStore();
   const translatorSettings = useTranslatorStore((s) => s.settings);
   const patchTranslator = useTranslatorStore((s) => s.patchSettings);
@@ -118,7 +126,8 @@ export function SettingsPage() {
   const timeline = useTimelineStore();
 
   const [section, setSection] = useState<SettingsSection>('general');
-  const [showApiKey, setShowApiKey] = useState(false);
+  const clips = useTimelineStore((s) => s.clips);
+  const ai = useAiStore();
   const [ffmpegInfo, setFfmpegInfo] = useState<{
     checked: boolean;
     installed: boolean;
@@ -148,6 +157,7 @@ export function SettingsPage() {
   useEffect(() => {
     void hydrateTranslator();
     void checkFfmpeg();
+    void useAiStore.getState().refresh();
   }, [hydrateTranslator, checkFfmpeg]);
 
   const flashSaved = (msg = 'Changes saved') => {
@@ -180,7 +190,7 @@ export function SettingsPage() {
     patchTranslator({
       sourceLanguage: 'auto',
       asrModel: 'small',
-      geminiModel: 'gemini-2.5-flash',
+      geminiModel: DEFAULT_GEMINI_MODEL,
       batchSize: 25,
       ttsProvider: 'edge_tts',
       khmerVoice: 'km-KH-PisethNeural',
@@ -215,8 +225,8 @@ export function SettingsPage() {
                   <Icon size={16} />
                 </div>
                 <div className="stg-nav-copy">
-                  <b>{label}</b>
-                  <span>{desc}</span>
+                  <b>{tr(label)}</b>
+                  <span>{tr(desc)}</span>
                 </div>
               </button>
             ))}
@@ -256,13 +266,18 @@ export function SettingsPage() {
                   <SlidersHorizontal size={18} />
                 </div>
                 <div>
-                  <h2>General &amp; Editor Workspace</h2>
-                  <p>Default canvas framing, timeline intelligence, and automatic project backups.</p>
+                  <h2>{tr('General & Editor Workspace')}</h2>
+                  <p>{tr('Default canvas framing, timeline intelligence, and automatic project backups.')}</p>
                 </div>
               </header>
 
               <div className="stg-block">
-                <span className="stg-field-label">Default Canvas Aspect Ratio</span>
+                <span className="stg-field-label">{tr('Interface language')}</span>
+                <LanguageSwitch />
+              </div>
+
+              <div className="stg-block">
+                <span className="stg-field-label">{tr('Default Canvas Aspect Ratio')}</span>
                 <SegmentedPills<AspectRatio>
                   value={settings.defaultAspectRatio}
                   options={[
@@ -296,6 +311,15 @@ export function SettingsPage() {
                   onChange={(v) => {
                     settings.update({ defaultSnapEnabled: v });
                     if (timeline.snapEnabled !== v) timeline.toggleSnap();
+                    flashSaved();
+                  }}
+                />
+                <ToggleRow
+                  title="Ripple All Tracks"
+                  desc="Cutting video also cuts and moves captions, voiceover and music."
+                  checked={timeline.syncRipple}
+                  onChange={() => {
+                    timeline.toggleSyncRipple();
                     flashSaved();
                   }}
                 />
@@ -435,6 +459,8 @@ export function SettingsPage() {
                   onChange={(value) => settings.update({ maxLines: value === 1 ? 1 : 2 })}
                 />
               </div>
+
+              <TestButton provider="faster_whisper" label="Test Faster-Whisper" />
             </section>
           )}
 
@@ -445,31 +471,34 @@ export function SettingsPage() {
                   <Languages size={18} />
                 </div>
                 <div>
-                  <h2>Gemini Khmer Translation</h2>
-                  <p>Natural, conversational spoken Khmer timed to each subtitle segment. Saved locally.</p>
+                  <h2>AI Translation</h2>
+                  <p>Natural, conversational spoken Khmer timed to each subtitle segment. Keys are stored encrypted.</p>
                 </div>
               </header>
 
-              <label className="stg-input-group">
-                <span>Gemini API Key</span>
-                <div className="stg-input-action">
-                  <input
-                    className="stg-input"
-                    type={showApiKey ? 'text' : 'password'}
-                    placeholder="AIza…"
-                    value={translatorSettings.geminiApiKey}
-                    onChange={(e) => patchTranslator({ geminiApiKey: e.target.value })}
-                  />
-                  <button
-                    type="button"
-                    className="stg-btn-ghost"
-                    onClick={() => setShowApiKey((v) => !v)}
-                    title={showApiKey ? 'Hide key' : 'Show key'}
-                  >
-                    {showApiKey ? <EyeOff size={15} /> : <Eye size={15} />}
-                  </button>
-                </div>
-              </label>
+              <KeyField provider="gemini" label="Gemini API Key" />
+              <div className="stg-grid-2">
+                <KeyField provider="openai" label="OpenAI API Key" />
+                <KeyField provider="anthropic" label="Anthropic API Key" />
+                <KeyField provider="openrouter" label="OpenRouter API Key" />
+              </div>
+              <h3>Provider endpoints and models</h3>
+              <div className="stg-grid-2">
+                {(['gemini','openai','anthropic','openrouter'] as const).map(provider=><div className="stg-input-group" key={provider}>
+                  <b>{provider}</b>
+                  <input className="stg-input" aria-label={`${provider} endpoint override`} placeholder="Default endpoint" value={ai.settings.providerOverrides[provider]?.endpoint||''} onChange={e=>void ai.save({providerOverrides:{...ai.settings.providerOverrides,[provider]:{...ai.settings.providerOverrides[provider],endpoint:e.target.value}}})}/>
+                  <input className="stg-input" aria-label={`${provider} model override`} placeholder="Default model" value={ai.settings.providerOverrides[provider]?.model||''} onChange={e=>void ai.save({providerOverrides:{...ai.settings.providerOverrides,[provider]:{...ai.settings.providerOverrides[provider],model:e.target.value}}})}/>
+                </div>)}
+              </div>
+              <h3>Capability routes</h3>
+              <div className="stg-grid-2">
+                {(['translate','transcribe','tts','chat'] as AiCapability[]).map(capability=>{const route=ai.settings.routes[capability];return <div className="stg-input-group" key={capability}>
+                  <b>{capability}</b>
+                  <input className="stg-input" aria-label={`${capability} primary provider`} value={route.primaryProvider} onChange={e=>void ai.save({routes:{...ai.settings.routes,[capability]:{...route,primaryProvider:e.target.value}}})}/>
+                  <input className="stg-input" aria-label={`${capability} fallback order`} value={route.fallbackOrder.join(', ')} onChange={e=>void ai.save({routes:{...ai.settings.routes,[capability]:{...route,fallbackOrder:e.target.value.split(',').map(x=>x.trim()).filter(Boolean)}}})}/>
+                  <div className="stg-grid-2"><input className="stg-input" aria-label={`${capability} timeout ms`} type="number" min={1000} max={600000} value={route.timeoutMs} onChange={e=>void ai.save({routes:{...ai.settings.routes,[capability]:{...route,timeoutMs:Math.max(1000,Math.min(600000,Number(e.target.value)||1000))}}})}/><input className="stg-input" aria-label={`${capability} retries`} type="number" min={0} max={5} value={route.retries} onChange={e=>void ai.save({routes:{...ai.settings.routes,[capability]:{...route,retries:Math.max(0,Math.min(5,Number(e.target.value)||0))}}})}/></div>
+                </div>})}
+              </div>
 
               <div className="stg-grid-2">
                 <label className="stg-input-group">
@@ -482,9 +511,11 @@ export function SettingsPage() {
                       flashSaved();
                     }}
                   >
-                    <option value="gemini-2.5-flash">gemini-2.5-flash (Fastest)</option>
-                    <option value="gemini-2.5-pro">gemini-2.5-pro (Highest Quality)</option>
-                    <option value="gemini-2.0-flash">gemini-2.0-flash</option>
+                    {GEMINI_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
 
@@ -502,6 +533,34 @@ export function SettingsPage() {
                   />
                 </label>
               </div>
+
+              <Tuning provider="gemini" />
+              <TestButton provider="gemini" model={translatorSettings.geminiModel} />
+              <p className="muted">
+                Current captions: {formatEstimate(estimateTranslation(clips.filter((c) => c.type === 'text').map((c) => c.name), translatorSettings.geminiModel, translatorSettings.batchSize))}. An estimate, not a bill.
+              </p>
+
+              <div className="stg-grid-2">
+                <label className="stg-input-group">
+                  <span>Caption translation</span>
+                  <select className="stg-select" value={ai.settings.translate} onChange={(e) => void ai.save({ translate: e.target.value as typeof ai.settings.translate })}>
+                    <option value="auto">AI with a saved key, then Google Translate</option>
+                    <option value="gemini">Gemini first</option>
+                    <option value="openai">OpenAI first</option>
+                    <option value="anthropic">Claude first</option>
+                    <option value="openrouter">OpenRouter first</option>
+                    <option value="google">Google Translate only</option>
+                    <option value="nllb">NLLB on this computer</option>
+                  </select>
+                </label>
+              </div>
+              <TranslationOptions />
+              <ToggleRow
+                title="Allow online fallback"
+                desc="If an on-computer provider fails, send the text to an online service instead."
+                checked={ai.settings.allowCloudFallback}
+                onChange={(v) => void ai.save({ allowCloudFallback: v })}
+              />
 
               <div className="stg-callout">
                 <div>
@@ -592,11 +651,43 @@ export function SettingsPage() {
                   onChange={(v) => patchTranslator({ muteOriginalAudio: v })}
                 />
                 <ToggleRow
-                  title="Burn-in Khmer Subtitles (Noto Sans Khmer)"
+                  title="Burn-in Khmer Subtitles (Kantumruy Pro)"
                   desc="Hardcode styled Khmer subtitles into exported dubbed MP4 videos."
                   checked={translatorSettings.burnSubtitles}
                   onChange={(v) => patchTranslator({ burnSubtitles: v })}
                 />
+              </div>
+
+              <div className="stg-subbox">
+                <div className="stg-subbox-head">
+                  <Mic size={15} />
+                  <div>
+                    <h3>Caption Voiceover &amp; Remote VoxCPM2</h3>
+                    <span>Used by Captions → Voiceover and Generate Audio. The settings above are for the Translator panel.</span>
+                  </div>
+                </div>
+
+                <label className="stg-input-group">
+                  <span>Voiceover provider</span>
+                  <VoiceProviderSelect className="stg-select" />
+                </label>
+                <TestButton provider="edge_tts" label="Test Edge TTS" />
+
+                <VoxCpmServerType />
+                <label className="stg-input-group">
+                  <span>Remote VoxCPM2 URL{ai.remoteUrlFromEnv ? ' (VOXCPM2_API_URL is used while this is empty)' : ''}</span>
+                  <input
+                    className="stg-input"
+                    type="url"
+                    placeholder="https://your-server/v1/audio/speech"
+                    key={ai.settings.providers.voxcpm2_remote.url}
+                    defaultValue={ai.settings.providers.voxcpm2_remote.url}
+                    onBlur={(e) => void ai.save({ providers: { voxcpm2_remote: { url: e.target.value.trim() } } })}
+                  />
+                </label>
+                <KeyField provider="voxcpm2_remote" label="Remote VoxCPM2 API Key" />
+                <Tuning provider="voxcpm2_remote" />
+                <TestButton provider="voxcpm2_remote" />
               </div>
 
               <div className="stg-subbox">
@@ -614,41 +705,15 @@ export function SettingsPage() {
                     className="stg-input"
                     type="text"
                     placeholder="openbmb/VoxCPM2"
-                    value={translatorSettings.voxcpmModelPath}
-                    onChange={(e) => patchTranslator({ voxcpmModelPath: e.target.value })}
+                    value={ai.settings.voxcpmModelPath || translatorSettings.voxcpmModelPath}
+                    onChange={(e) => {patchTranslator({ voxcpmModelPath: e.target.value });useAiStore.setState(s=>({settings:{...s.settings,voxcpmModelPath:e.target.value}}));}}
+                    onBlur={(e)=>void ai.save({voxcpmModelPath:e.target.value.trim()})}
                   />
                 </label>
+                <label className="stg-input-group"><span>Fallback order</span><select className="stg-select" value={ai.settings.voiceFallbackOrder.join(',')} onChange={e=>{const order=e.target.value.split(',') as typeof ai.settings.voiceFallbackOrder;void ai.save({voiceFallbackOrder:order});}}><option value="voxcpm2_local,voxcpm2_remote,edge_tts">Local → Remote → Edge TTS</option><option value="voxcpm2_local,edge_tts,voxcpm2_remote">Local → Edge TTS → Remote</option><option value="voxcpm2_remote,voxcpm2_local,edge_tts">Remote → Local → Edge TTS</option><option value="edge_tts,voxcpm2_local,voxcpm2_remote">Edge TTS → Local → Remote</option></select></label>
+                <TestLocalVoxButton />
 
-                <div className="stg-grid-2">
-                  <label className="stg-input-group">
-                    <span>Compute Device</span>
-                    <select
-                      className="stg-select"
-                      value={translatorSettings.voxcpmDevice}
-                      onChange={(e) =>
-                        patchTranslator({ voxcpmDevice: e.target.value as 'auto' | 'mps' | 'cuda' | 'cpu' })
-                      }
-                    >
-                      <option value="auto">Auto (CUDA → MPS → CPU)</option>
-                      <option value="mps">MPS (Apple Silicon)</option>
-                      <option value="cuda">CUDA (NVIDIA GPU)</option>
-                      <option value="cpu">CPU</option>
-                    </select>
-                  </label>
-                  <label className="stg-input-group">
-                    <span>Inference Steps (4–25)</span>
-                    <input
-                      className="stg-input"
-                      type="number"
-                      min={4}
-                      max={25}
-                      value={translatorSettings.voxcpmSteps}
-                      onChange={(e) =>
-                        patchTranslator({ voxcpmSteps: Math.max(4, Math.min(25, Number(e.target.value) || 10)) })
-                      }
-                    />
-                  </label>
-                </div>
+                <VoxCpmOptions />
 
                 <label className="stg-input-group">
                   <span>Voice Design Style Prompt (optional)</span>
@@ -658,6 +723,7 @@ export function SettingsPage() {
                     placeholder="e.g. A warm, clear Cambodian narrator"
                     value={translatorSettings.voxcpmStylePrompt}
                     onChange={(e) => patchTranslator({ voxcpmStylePrompt: e.target.value })}
+                    onBlur={(e) => void ai.save({ voxcpm: { ...ai.settings.voxcpm, style: e.target.value.trim() } })}
                   />
                 </label>
 
@@ -894,6 +960,7 @@ export function SettingsPage() {
                   </button>
                 </div>
                 {cacheMsg && <p className="stg-ok-text" style={{ margin: 0, fontSize: 12 }}>{cacheMsg}</p>}
+                <MediaCacheManager />
               </section>
             </div>
           )}

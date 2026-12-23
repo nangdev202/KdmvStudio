@@ -26,7 +26,7 @@ export function parseSrt(content: string): SrtCue[] {
     const other = body.filter(line => !hasKhmer(line));
     // only a block of one script followed by a block of the other counts as two languages
     const flips = body.filter((line, i) => i && hasKhmer(line) !== hasKhmer(body[i - 1])).length;
-    if (flips !== 1 || !other.some(line => /[a-z]/i.test(line))) return [{ start, end, text: body.join('\n') }];
+    if (flips !== 1 || !other.some(line => /\p{L}/u.test(line))) return [{ start, end, text: body.join('\n') }];
     const first = hasKhmer(body[0]) ? khmer : other;
     return [{ start, end, text: first.join('\n'), secondaryText: (first === khmer ? other : khmer).join('\n') }];
   });

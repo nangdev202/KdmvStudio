@@ -1,4 +1,5 @@
-FROM node:26-bookworm-slim AS base
+ARG NODE_IMAGE=node:26-bookworm-slim
+FROM ${NODE_IMAGE} AS base
 WORKDIR /app
 
 # Electron's Linux runtime needs these shared libraries even when the source is

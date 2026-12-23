@@ -1,27 +1,16 @@
 import { Keyboard, Languages, Sparkles, Video } from 'lucide-react';
 import { PageShell } from './PageShell';
+import { DiagnosticsPanel } from '../components/DiagnosticsPanel';
+import { GROUPS } from '../components/timeline/ShortcutsModal';
 
-const shortcuts = [
-  ['Space / K', 'Play or pause'],
-  ['J / L', 'Jump back / forward 1s'],
-  ['← →', 'Step one frame'],
-  ['S or ⌘ B', 'Split selected clip at playhead'],
-  ['[ / ]', 'Trim clip start / end to playhead'],
-  ['0', 'Zoom timeline to fit'],
-  ['M', 'Toggle beat marker at playhead'],
-  ['Delete / ⇧ Delete', 'Delete / ripple delete clip'],
-  ['⌘ Z / ⇧ ⌘ Z', 'Undo / redo'],
-  ['⌘ S / ⇧ ⌘ S', 'Save / save as'],
-  ['⌘ O', 'Open project'],
-  ['⌘ C / ⌘ V', 'Copy / paste clip'],
-  ['⌘ D', 'Duplicate clip'],
-];
+const shortcuts = GROUPS.flatMap(([, rows]) => rows);
 
 export function HelpPage() {
   return (
     <PageShell title="Help & Shortcuts">
       <div className="hm-wrap hlp-grid">
         <div className="stg-stack">
+          <DiagnosticsPanel />
           <section className="stg-panel">
             <header className="stg-panel-head">
               <div className="stg-panel-icon accent">
@@ -48,7 +37,7 @@ export function HelpPage() {
               <li>
                 In <b>Dub</b>, generate Khmer voice with <b>Edge TTS</b> or local <b>VoxCPM2</b>, then click{' '}
                 <b>Apply Dub &amp; Subs to Timeline</b> or <b>Export Dubbed MP4</b> (or use{' '}
-                <b>1-Click Auto Translate &amp; Dub</b>).
+                <b>1-Click Auto Caption &amp; Dubbing</b>).
               </li>
             </ol>
           </section>
@@ -65,7 +54,8 @@ export function HelpPage() {
             </header>
             <ol className="hlp-steps">
               <li>Import video, audio, or images from the Media panel and drop them onto the Timeline.</li>
-              <li>Drag clip edges to trim, press <code>S</code> to split, or use <code>[</code> / <code>]</code> to trim to playhead.</li>
+              <li>Drag clip edges to trim, press <code>S</code> to split, or use <code>Q</code> / <code>W</code> to cut up to the playhead and close the gap.</li>
+              <li>Leave <b>Sync</b> on so cutting video also moves captions, voiceover and music.</li>
               <li>Select any clip to adjust transform, color, effects, speed curves, or audio in the right Inspector.</li>
               <li>Press <b>Export</b> in the top-right and pick a platform preset (hardware GPU encoding enabled automatically).</li>
             </ol>
@@ -96,7 +86,7 @@ export function HelpPage() {
             </div>
             <div>
               <h2>Keyboard Shortcuts</h2>
-              <p>On Windows and Linux use Ctrl in place of ⌘.</p>
+              <p>On a Mac use ⌘ in place of Ctrl.</p>
             </div>
           </header>
           <div className="hlp-shortcuts">

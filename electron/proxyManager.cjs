@@ -12,6 +12,7 @@ function key(file, st) {
 
 const queue = [];
 const active = new Map();
+const sourceByClip = new Map();
 
 function maxConcurrency() {
   return getDeviceProfile().recommended.proxyConcurrency || 2;
@@ -25,6 +26,7 @@ function pump() {
 }
 
 function run({ clipId, sourcePath, emit, root, resolve, reject }) {
+  sourceByClip.set(clipId, sourcePath);
   fs.stat(sourcePath, (err, st) => {
     if (err) return reject(err);
     const out = path.join(root, `${key(sourcePath, st)}.mp4`);
@@ -97,5 +99,41 @@ function abortAll() {
   active.clear();
   queue.length = 0;
 }
+function invalidateSource(sourcePath) {
+  for(const [clipId,source] of sourceByClip) if(source===sourcePath){active.get(clipId)?.kill('SIGTERM');active.delete(clipId);sourceByClip.delete(clipId);}
+  for(let i=queue.length-1;i>=0;i--)if(queue[i].sourcePath===sourcePath){const [job]=queue.splice(i,1);job.reject(new Error('Proxy source was relinked.'));}
+}
 
-module.exports = { ensureProxy, abortAll };
+/**
+ * The source moved. When it is the same file (same size), its proxy is renamed to match the new place instead of
+ * being encoded again. `was` is what the project recorded about the old file.
+ */
+function relinkProxy(oldPath, newPath, was, root) {
+  invalidateSource(oldPath);
+  try {
+    const now = fs.statSync(newPath);
+    if (!was?.fileSize || !was.mtimeMs || now.size !== was.fileSize) return {};
+    const before = path.join(root, `${key(oldPath, { size: was.fileSize, mtimeMs: was.mtimeMs })}.mp4`);
+    if (!fs.existsSync(before)) return {};
+    const after = path.join(root, `${key(newPath, now)}.mp4`);
+    if (before !== after) fs.renameSync(before, after);
+    return { proxySrc: after };
+  } catch {
+    return {};
+  }
+}
+
+/** Deletes the cached proxies in `root` and says how much space that freed. */
+function clearCache(root) {
+  let freedBytes = 0;
+  try {
+    for (const name of fs.readdirSync(root)) {
+      const file = path.join(root, name);
+      freedBytes += fs.statSync(file).size;
+      fs.unlinkSync(file);
+    }
+  } catch {}
+  return { freedBytes };
+}
+
+module.exports = { ensureProxy, abortAll, clearCache, invalidateSource, relinkProxy };

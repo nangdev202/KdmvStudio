@@ -1,20 +1,27 @@
 import { create } from 'zustand';
-import type { AspectRatio, TimelineClipState } from '../types/editor';
+import type { AspectRatio, SavedSequence, TimelineClipState, TimelineMarker } from '../types/editor';
 import { load, store } from '../utils/storage';
 import { useSettingsStore } from './useSettingsStore';
 import { fileName, isLocalPath, mediaKind } from '../utils/media';
 import { useTimelineStore, type TimelineTrack } from './useTimelineStore';
 import { useMediaStore, type MediaItem } from './useMediaStore';
 import { useEditorStore } from './editorStore';
+import type { VoiceProfile } from '../types/audioGen';
+import type { GlossaryTerm } from '../types/projectFile';
+import type { MissingProjectMedia, RecoverySnapshot } from '../types/projectSafety';
+import { generateAssSubtitles } from '../utils/assSubtitles';
 
 export interface RecentProject { path: string; name: string; openedAt: string; }
-interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; }
+export type { MissingProjectMedia };
+interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; speakerVoiceProfiles?: Record<string, VoiceProfile>; glossary?: GlossaryTerm[]; markers?: TimelineMarker[]; sequences?: SavedSequence[]; }
 
 const nameOf = (path: string) => fileName(path).replace(/\.capproj$/i, '');
+let activeSpeakerVoiceProfiles: Record<string, VoiceProfile> = {};
+let activeGlossary: GlossaryTerm[] = [];
 const defaultTracks = useTimelineStore.getState().tracks;
 const current = () => {
-  const { tracks, clips, beatMarkers } = useTimelineStore.getState();
-  return { tracks, clips, beatMarkers, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio };
+  const { tracks, clips, beatMarkers, markers, sequences } = useTimelineStore.getState();
+  return { tracks, clips, beatMarkers, markers, sequences, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio, speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary };
 };
 let saved: ReturnType<typeof current> | null = current();
 
@@ -27,10 +34,13 @@ export function isDirty() {
 const mayDiscard = () => !isDirty() || window.confirm('Discard unsaved changes to the current project?');
 
 function apply(project: SavedProject) {
+  activeSpeakerVoiceProfiles = project.speakerVoiceProfiles ?? {};
+  activeGlossary = project.glossary ?? [];
+  useProjectStore.setState({speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary, missingMedia:[]});
   const tracks = project.tracks?.length ? project.tracks : defaultTracks;
   useTimelineStore.setState({
     // projects saved before the effect track get one
-    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [],
+    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [], markers: project.markers ?? [], sequences: project.sequences ?? [], selection: [],
     past: [], future: [], selectedClipId: null, currentTime: 0, playheadTime: 0,
   });
   // Projects saved without a media list still get their files back from the clips.
@@ -45,6 +55,17 @@ interface ProjectStore {
   title: string;
   filePath?: string;
   notice: string;
+  missingMedia: MissingProjectMedia[];
+  relinkMedia: (mapping: Record<string,string>) => void;
+  collectProject: () => Promise<void>;
+  /** Versions offered after a crash; null when there is nothing to ask. */
+  recovery: RecoverySnapshot[] | null;
+  restoreRecovery: (snapshot: RecoverySnapshot) => void;
+  dismissRecovery: () => void;
+  speakerVoiceProfiles: Record<string, VoiceProfile>;
+  glossary: GlossaryTerm[];
+  setGlossary: (terms: GlossaryTerm[]) => void;
+  setSpeakerVoiceProfile: (speakerId: string, profile?: VoiceProfile) => void;
   recent: RecentProject[];
   setTitle: (title: string) => void;
   newProject: () => void;
@@ -61,6 +82,46 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
   return {
     title: 'Untitled project',
     notice: '',
+    missingMedia: [],
+    relinkMedia: mapping => {
+      const rows=get().missingMedia; const replacements=new Map(rows.filter(r=>mapping[r.clipId]).map(r=>[r.absolutePath,mapping[r.clipId]]));
+      for(const [oldPath, newPath] of replacements) {
+        const was=rows.find(r=>r.absolutePath===oldPath);
+        void window.kdmv?.relinkProxy({oldPath,newPath,fileSize:was?.fileSize,mtimeMs:was?.mtimeMs}).then(({proxySrc})=>{
+          if(proxySrc) useTimelineStore.setState(s=>({clips:s.clips.map(c=>c.src===newPath?{...c,proxySrc,proxyStatus:'ready' as const}:c)}));
+        });
+      }
+      useTimelineStore.getState().editClips(list=>list.map(c=>{const src=replacements.get(c.src);return src?{...c,src,proxySrc:undefined,proxyStatus:undefined}:c;}));
+      useMediaStore.setState(state=>({items:state.items.map(item=>{const p=replacements.get(item.path);return p?{...item,path:p,name:fileName(p)}:item;})}));
+      set({missingMedia:rows.filter(r=>!mapping[r.clipId]),notice:rows.some(r=>!mapping[r.clipId])?'Some media still needs relinking.':''});
+    },
+    collectProject: async () => {
+      if (!window.kdmv?.collectProject) return set({ notice: 'Packaging works only in the desktop app.' });
+      try {
+        const project = current();
+        const captions = project.clips.filter(c => c.type === 'text');
+        const assSubtitles = captions.length ? generateAssSubtitles({ clips: captions, resolution: project.aspectRatio === '9:16' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 } }) : undefined;
+        const result = await window.kdmv.collectProject({ ...project, title: get().title, assSubtitles });
+        if (result.ok) set({ notice: `Project packaged to ${result.folder}${result.missing?.length ? `. Not found, so left out: ${result.missing.join(', ')}` : ''}` });
+      } catch (error) {
+        set({ notice: `Could not package project. ${message(error)}` });
+      }
+    },
+    recovery: null,
+    restoreRecovery: snapshot => {
+      apply(snapshot.project as SavedProject);
+      if (snapshot.dirty !== false) saved = null;
+      set({ title: snapshot.title ?? 'Recovered project', filePath: snapshot.filePath, recovery: null, notice: 'Recovered unsaved work.' });
+    },
+    dismissRecovery: () => {
+      void window.kdmv?.clearRecoverySnapshots();
+      store(SESSION, null);
+      set({ recovery: null });
+    },
+    speakerVoiceProfiles: {},
+    glossary: [],
+    setGlossary: (terms) => { const glossary=terms.filter(t=>t.source.trim()&&t.translation.trim()); activeGlossary=glossary; set({glossary}); },
+    setSpeakerVoiceProfile: (speakerId, profile) => set(state => { const next={...state.speakerVoiceProfiles}; if(profile) next[speakerId]=profile; else delete next[speakerId]; activeSpeakerVoiceProfiles=next; return {speakerVoiceProfiles:next}; }),
     recent: load<RecentProject[]>('kdmv.recent', []),
     setTitle: (next) => {
       const clean = next.trim();
@@ -68,6 +129,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
     },
     newProject: () => {
       if (!mayDiscard()) return;
+      void window.kdmv?.clearRecoverySnapshots();
       apply({ clips: [] });
       set({ title: 'Untitled project', filePath: undefined, notice: '' });
       useEditorStore.getState().go('editor');
@@ -86,9 +148,10 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
         const result = path ? await window.kdmv.openProjectPath(path) : await window.kdmv.openProject();
         if (!result.ok || !result.file || !result.filePath) return;
         apply(result.file.project);
+        void window.kdmv.clearRecoverySnapshots();
         remember(result.filePath);
         const missing = result.missingMedia ?? [];
-        set({ title: nameOf(result.filePath), filePath: result.filePath, notice: missing.length ? `Missing files: ${missing.map(m => m.fileName).join(', ')}` : '' });
+        set({ title: nameOf(result.filePath), filePath: result.filePath, missingMedia: missing, notice: missing.length ? `Missing files: ${missing.map(m => m.fileName).join(', ')}` : '' });
         useEditorStore.getState().go('editor');
       } catch (error) {
         set({ notice: `Could not open the project. ${message(error)}` });
@@ -102,6 +165,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
           ? await window.kdmv.saveProjectAs({ project: snapshot })
           : await window.kdmv.saveProject({ project: snapshot, filePath: get().filePath });
         if (!result.ok || !result.filePath) return;
+        void window.kdmv.clearRecoverySnapshots();
         saved = snapshot;
         remember(result.filePath);
         set({ title: nameOf(result.filePath), filePath: result.filePath, notice: '' });
@@ -116,20 +180,44 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
 interface Session { project: SavedProject; title: string; filePath?: string; dirty: boolean; }
 const SESSION = 'kdmv.session';
 
+let lastRecoverySnapshot=0;
 function writeSession() {
   const { title, filePath } = useProjectStore.getState();
-  const ok = store(SESSION, { project: current(), title, filePath, dirty: isDirty() } satisfies Session);
+  const project=current(); const dirty=isDirty();
+  const ok = store(SESSION, { project, title, filePath, dirty } satisfies Session);
+  const now=Date.now();
+  if(window.kdmv?.saveRecoverySnapshot && now-lastRecoverySnapshot>=30000) { lastRecoverySnapshot=now; void window.kdmv.saveRecoverySnapshot({project,title,filePath,dirty}).catch(()=>{}); }
   if (!ok) useProjectStore.setState({ notice: 'Autosave failed: storage is full. Save the project to a file.' });
+}
+
+/** After a crash the user picks what to bring back; after a normal exit the last session simply returns. */
+async function restoreAtStartup() {
+  const session = load<Session | null>(SESSION, null);
+  const status = await window.kdmv?.recoveryStatus?.().catch(() => undefined);
+  const unsaved = (status?.snapshots ?? []).filter(s => s.dirty && s.project);
+  if (status?.uncleanExit) {
+    // the session kept in this window is newer than any rolling snapshot
+    const last: RecoverySnapshot[] = session?.dirty && session.project?.clips ? [{ ...session, createdAt: new Date().toISOString() }] : [];
+    if (last.length || unsaved.length) return useProjectStore.setState({ recovery: [...last, ...unsaved] });
+  }
+  if (session?.project?.clips) {
+    if (session.dirty && !window.confirm(`KdmvStudio recovered an unsaved ${session.title || 'project'} session. Restore it?`)) {
+      apply({ clips: [] });
+      useProjectStore.setState({ title: 'Untitled project', filePath: undefined });
+      store(SESSION, null);
+      return;
+    }
+    apply(session.project);
+    if (session.dirty) saved = null;
+    useProjectStore.setState({ title: session.title, filePath: session.filePath });
+  } else if (unsaved.length) {
+    useProjectStore.setState({ recovery: unsaved });
+  }
 }
 
 /** Brings back the last session, then keeps it (and the project file, if there is one) up to date. */
 export function startAutosave() {
-  const session = load<Session | null>(SESSION, null);
-  if (session?.project?.clips) {
-    apply(session.project);
-    if (session.dirty) saved = null;
-    useProjectStore.setState({ title: session.title, filePath: session.filePath });
-  }
+  void restoreAtStartup();
 
   let written = current();
   let meta = useProjectStore.getState();

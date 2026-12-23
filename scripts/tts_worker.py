@@ -10,12 +10,140 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+_VOX_MODEL = None
+_VOX_MODEL_PATH = None
+_VOX_DEVICE = 'cpu'
+
+
+def map_vox_error(exc: BaseException) -> str:
+    message = str(exc).lower()
+    if isinstance(exc, (FileNotFoundError, ModuleNotFoundError)) or any(x in message for x in ('not found', 'no such file', 'missing model', 'repository not found', 'could not locate')):
+        return 'MODEL_MISSING'
+    if any(x in message for x in ('out of memory', 'cuda oom', 'mps backend out of memory', 'not enough vram', 'insufficient vram', "can't allocate memory", 'cannot allocate memory')):
+        return 'VRAM_INSUFFICIENT'
+    return 'WORKER_CRASHED'
+
+
+def _load_vox(model_path: str = '', device: str = 'auto', denoise: bool = False):
+    global _VOX_MODEL, _VOX_MODEL_PATH, _VOX_DEVICE
+    requested = model_path or os.environ.get('VOXCPM2_MODEL', 'openbmb/VoxCPM2')
+    wanted = (requested, device, denoise)
+    if _VOX_MODEL is not None and wanted == _VOX_MODEL_PATH:
+        return _VOX_MODEL
+    try:
+        import torch  # type: ignore
+        from voxcpm import VoxCPM  # type: ignore
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise RuntimeError(f'MODEL_MISSING: VoxCPM2 runtime is not installed: {exc}') from exc
+    if _VOX_MODEL is not None:
+        _VOX_MODEL = None
+        try: torch.cuda.empty_cache()
+        except Exception: pass
+    _VOX_DEVICE = 'cuda' if torch.cuda.is_available() else ('mps' if getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available() else 'cpu')
+    options: dict[str, Any] = {'load_denoiser': denoise}
+    if device != 'auto':
+        _VOX_DEVICE = device
+        options['device'] = device
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            _VOX_MODEL = VoxCPM.from_pretrained(requested, **options)
+        _VOX_MODEL_PATH = wanted
+        return _VOX_MODEL
+    except Exception as exc:
+        code = map_vox_error(exc)
+        if 'out of memory' in str(exc).lower():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        raise RuntimeError(f'{code}: {exc}') from exc
+
+
+def synthesize_voxcpm2(req: dict[str, Any]) -> dict[str, Any]:
+    text = str(req.get('text') or '').strip()
+    if not text:
+        return {'ok': False, 'errorCode': 'WORKER_CRASHED', 'error': 'Empty text.'}
+    out = Path(str(req.get('out') or '')).resolve()
+    if not str(req.get('out') or '').strip():
+        return {'ok': False, 'errorCode': 'WORKER_CRASHED', 'error': 'Output path is missing.'}
+    profile = req.get('voiceProfile') or {}
+    mode = profile.get('mode') or 'preset'
+    settings = req.get('generation') or {}
+    style = str(settings.get('style') or '').strip()
+    if mode == 'design' and profile.get('designPrompt'):
+        text = f"({profile['designPrompt']}){text}"
+    elif style and not str(profile.get('referenceTranscript') or '').strip():
+        text = f"({style}){text}"
+    try:
+        model = _load_vox(str(req.get('modelPath') or ''), str(settings.get('device') or 'auto'), bool(settings.get('denoise')))
+        kwargs: dict[str, Any] = {
+            'text': text,
+            'cfg_value': float(settings.get('cfgValue') or 2.0),
+            'inference_timesteps': int(settings.get('steps') or 10),
+            'normalize': bool(settings.get('normalize')),
+            'denoise': bool(settings.get('denoise')),
+            'retry_badcase': settings.get('retryBadcase') is not False,
+        }
+        ref = str(profile.get('referenceAudioPath') or '')
+        if mode == 'clone' or profile.get('referenceAudioPath'):
+            if not ref or not Path(ref).is_file():
+                return {'ok': False, 'errorCode': 'MODEL_MISSING', 'error': 'Voice clone reference audio is missing.'}
+            kwargs['reference_wav_path'] = ref
+            transcript = str(profile.get('referenceTranscript') or '').strip()
+            if transcript:
+                kwargs['prompt_wav_path'] = ref
+                kwargs['prompt_text'] = transcript
+        with contextlib.redirect_stdout(sys.stderr):
+            wav = model.generate(**kwargs)
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
+        sample_rate = int(getattr(getattr(model, 'tts_model', None), 'sample_rate', 48000) or 48000)
+        if sample_rate != 48000:
+            try:
+                import torch  # type: ignore
+                import torchaudio.functional as AF  # type: ignore
+                tensor = torch.as_tensor(wav).float().reshape(1, -1)
+                wav = AF.resample(tensor, sample_rate, 48000).squeeze(0).cpu().numpy()
+            except Exception as exc:
+                raise RuntimeError(f'WORKER_CRASHED: Could not resample VoxCPM2 output to 48kHz: {exc}') from exc
+            sample_rate = 48000
+        out.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(out), np.asarray(wav).reshape(-1), 48000, subtype='PCM_16')
+        duration = round(len(np.asarray(wav).reshape(-1)) / 48000, 3)
+        return {'ok': True, 'out': str(out), 'durationSec': duration, 'sampleRate': 48000, 'device': _VOX_DEVICE}
+    except Exception as exc:
+        message = str(exc)
+        code = next((c for c in ('MODEL_MISSING', 'VRAM_INSUFFICIENT', 'WORKER_CRASHED') if message.startswith(c + ':')), map_vox_error(exc))
+        return {'ok': False, 'errorCode': code, 'error': message.split(': ', 1)[-1], 'device': _VOX_DEVICE}
+
+
+def run_server(backend: str) -> int:
+    for line in sys.stdin:
+        request_id = None
+        try:
+            req = json.loads(line)
+            request_id = req.get('id')
+            if backend == 'voxcpm2':
+                if req.get('op') == 'health':
+                    model = _load_vox(str(req.get('modelPath') or ''))
+                    result = {'ok': True, 'loaded': model is not None, 'device': _VOX_DEVICE, 'sampleRate': 48000}
+                else:
+                    result = synthesize_voxcpm2(req)
+            else:
+                result = {'ok': False, 'errorCode': 'WORKER_CRASHED', 'error': f'Unsupported backend: {backend}'}
+        except Exception as exc:
+            message = str(exc)
+            result = {'ok': False, 'errorCode': next((c for c in ('MODEL_MISSING','VRAM_INSUFFICIENT','WORKER_CRASHED') if message.startswith(c + ':')), map_vox_error(exc)), 'error': message}
+        print(json.dumps({'id': request_id, **result}, ensure_ascii=False), flush=True)
+    return 0
 
 
 def format_rate(speed: float) -> str:
@@ -218,7 +346,23 @@ def main() -> int:
     parser.add_argument("--timings-out", default="")
     parser.add_argument("--batch", default="", help="Path to batch manifest JSON.")
     parser.add_argument("--result-out", default="", help="Path to write batch result JSON.")
+    parser.add_argument('--backend', choices=['edge_tts', 'voxcpm2'], default='edge_tts')
+    parser.add_argument('--model-path', default='')
+    parser.add_argument('--server', action='store_true', help='Keep one worker process alive and read JSON requests from stdin.')
     args = parser.parse_args()
+
+    if args.server:
+        return run_server(args.backend)
+
+    if args.backend == 'voxcpm2':
+        req = {'text': args.text, 'out': args.out, 'modelPath': args.model_path}
+        result = synthesize_voxcpm2(req)
+        if not result.get('ok'):
+            print(json.dumps(result, ensure_ascii=False), file=sys.stderr)
+            return 4
+        if args.timings_out:
+            Path(args.timings_out).resolve().write_text(json.dumps({'durationSec': result.get('durationSec'), 'words': []}), encoding='utf-8')
+        return 0
 
     if args.batch:
         manifest = Path(args.batch).resolve()

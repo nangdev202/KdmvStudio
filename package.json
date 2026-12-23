@@ -7,9 +7,15 @@
     "postinstall": "install-electron",
     "dev": "concurrently -k \"vite\" \"wait-on http://localhost:5173 && electron .\"",
     "build": "tsc -b && vite build",
+    "clean": "node scripts/clean-build.cjs",
     "preview": "vite preview",
     "test": "vitest run",
-    "dist": "npm run build && electron-builder --win"
+    "typecheck": "tsc -b",
+    "test:smoke": "node --test smoke/workerFraming.node.cjs smoke/staleName.node.cjs smoke/mainModules.node.cjs",
+    "dist": "npm run dist:win",
+    "dist:win": "npm run clean && npm run build && electron-builder --win nsis",
+    "dist:mac": "npm run clean && npm run build && electron-builder --mac dmg zip",
+    "dist:linux": "npm run clean && npm run build && electron-builder --linux AppImage deb"
   },
   "devDependencies": {
     "@huggingface/transformers": "^4.3.2",
@@ -39,12 +45,17 @@
     "files": [
       "dist/**",
       "electron/**",
+      "src/utils/aiRouterService.ts",
+      "src/utils/silence.ts",
       "scripts/**",
       "prompts/**",
       "public/fonts/**",
       "public/icon.*",
       "!**/*.test.*",
-      "!**/__pycache__/**"
+      "!**/__pycache__/**",
+      "!**/.git/**",
+      "!**/*.tsbuildinfo",
+      "!tsconfig.tsbuildinfo"
     ],
     "directories": {
       "output": "release"
@@ -52,6 +63,14 @@
     "win": {
       "target": "nsis",
       "icon": "public/icon.ico"
+    },
+    "mac": {
+      "category": "public.app-category.video",
+      "target": ["dmg", "zip"]
+    },
+    "linux": {
+      "category": "AudioVideo",
+      "target": ["AppImage", "deb"]
     },
     "nsis": {
       "oneClick": false,

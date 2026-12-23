@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FileText,
   FilePlus2,
   Film,
   FolderOpen,
@@ -34,10 +35,22 @@ import {
   Volume2,
   VolumeX,
   ZoomIn,
+  Copy,
+  Eye,
+  EyeOff,
+  FoldHorizontal,
+  Layers,
+  Keyboard,
+  ListX,
+  Lock,
+  LockOpen,
+  Scissors,
+  Snowflake,
 } from 'lucide-react';
 import { isDirty, useProjectStore } from '../store/useProjectStore';
 import { VoiceRecorder } from './VoiceRecorder';
 import { TimelineClip } from './TimelineClip';
+import { CompoundBlocks, TimelineExtraTools, TimelineMarkerFlags } from './timeline/TimelineExtras';
 import { MediaPanel } from './MediaPanel';
 import { addMediaToTimeline, useMediaStore } from '../store/useMediaStore';
 import { PreviewCanvas } from './PreviewCanvas';
@@ -60,7 +73,16 @@ import { formatTime } from '../utils/formatTime';
 import { readAudio } from '../utils/ai';
 import { detectAudioBeats } from '../utils/beatDetection';
 import { isLocalPath, mediaKind } from '../utils/media';
-import { speedOf } from '../utils/trim';
+import { speedOf, type Edge } from '../utils/trim';
+import { editPoints, jumpPoint, nudge, trimToPlayhead } from '../utils/timelineNav';
+import { ShortcutsModal } from './timeline/ShortcutsModal';
+import { LanguageSwitch } from './LanguageSwitch';
+import { useT } from '../i18n';
+import { RelinkMissingMediaModal } from './RelinkMissingMediaModal';
+import { CrashRecoveryModal } from './CrashRecoveryModal';
+
+/** Height of one track row; styles.css draws .track and .track-label at the same height. */
+const TRACK_HEIGHT = 52;
 
 const tabs: { label: AssetTab; icon: React.ElementType }[] = [
   { label: 'Media', icon: Film },
@@ -75,10 +97,11 @@ const tabs: { label: AssetTab; icon: React.ElementType }[] = [
 
 export function Editor() {
   const { state, setTab, togglePlay, setRatio, go } = useEditorStore();
-  const { title, notice, setTitle, newProject, saveProject, openProject } = useProjectStore();
+  const { title, notice, setTitle, newProject, saveProject, openProject, collectProject } = useProjectStore();
   const previewArea = useRef<HTMLDivElement>(null);
   const tracksScroll = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const fileMenuRef = useRef<HTMLDivElement>(null);
   const timeline = useTimelineStore();
   const frame = useRef<number | undefined>(undefined);
   const total = Math.max(42, ...timeline.clips.map((c) => c.startTime + c.duration));
@@ -88,7 +111,10 @@ export function Editor() {
   const [captionsModal, setCaptionsModal] = useState<{ open: boolean; tab?: 'generate' | 'edit' | 'timing' | 'style' | 'translate' | 'voiceover' }>({ open: false });
   const [audioGenModal, setAudioGenModal] = useState<{ open: boolean; mode?: AudioGenMode }>({ open: false });
   const [showExport, setShowExport] = useState(false);
+  const tr = useT();
+  const request = useEditorStore((s) => s.request);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(title);
   const [sidebar, setSidebar] = useState(312);
@@ -96,15 +122,29 @@ export function Editor() {
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
   const [masterMuted, setMasterMuted] = useState(false);
   const [detectingBeats, setDetectingBeats] = useState(false);
+  const [timelineHeight, setTimelineHeight] = useState(340);
+  const trackLabels = useRef<HTMLDivElement>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+
+  // a tool chosen on another page opens once the editor is up
+  useEffect(() => {
+    if (!request) return;
+    if ('captions' in request) setCaptionsModal({ open: true, tab: request.captions });
+    else if ('audio' in request) setAudioGenModal({ open: true, mode: request.audio });
+    else if ('exportVideo' in request) setShowExport(true);
+    else if ('shortcuts' in request) setShowShortcuts(true);
+    useEditorStore.getState().clearRequest();
+  }, [request]);
 
   useEffect(() => {
     if (!menuOpen) return;
     const onOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+      if (fileMenuRef.current && !fileMenuRef.current.contains(e.target as Node)) setFileMenuOpen(false);
     };
     window.addEventListener('mousedown', onOutside);
     return () => window.removeEventListener('mousedown', onOutside);
-  }, [menuOpen]);
+  }, [menuOpen, fileMenuOpen]);
 
   useEffect(() => {
     const ignore = (e: DragEvent) => {
@@ -125,9 +165,16 @@ export function Editor() {
       const typing = target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
       if (typing && !(mod && ['s', 'o'].includes(e.key.toLowerCase()))) return;
       if (target.closest('.ui-modal') && !(mod && ['s', 'o', 'z'].includes(e.key.toLowerCase()))) return;
+      // Keep native keyboard behavior when focus moves to controls during playback.
+      // In particular, Space should activate the focused button instead of toggling
+      // playback globally, and arrow keys should remain available to focused controls.
+      const focusedControl = target.closest('button, a[href], [role="button"], [role="textbox"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])');
+      if (focusedControl && !(mod && ['s', 'o', 'z'].includes(e.key.toLowerCase()))) return;
       if (e.code === 'Space' || e.key.toLowerCase() === 'k') {
         e.preventDefault();
         togglePlay();
+      } else if (e.key.toLowerCase() === 'm' && e.shiftKey && !mod) {
+        timeline.addMarker();
       } else if (e.key.toLowerCase() === 'm' && !mod) {
         e.preventDefault();
         timeline.toggleBeatMarker(timeline.playheadTime);
@@ -138,41 +185,28 @@ export function Editor() {
       } else if ((mod && e.key.toLowerCase() === 'b') || (!mod && e.key.toLowerCase() === 's')) {
         e.preventDefault();
         timeline.splitClipAtPlayhead();
-      } else if (!mod && e.key === '[') {
-        const clip = timeline.clips.find((c) => c.id === timeline.selectedClipId);
-        if (clip && timeline.playheadTime > clip.startTime && timeline.playheadTime < clip.startTime + clip.duration - 0.1) {
-          e.preventDefault();
-          const delta = timeline.playheadTime - clip.startTime;
-          timeline.editClips((list) =>
-            list.map((c) =>
-              c.id === clip.id
-                ? {
-                    ...c,
-                    startTime: timeline.playheadTime,
-                    inPoint: c.inPoint + delta * speedOf(c),
-                    duration: Math.max(0.1, c.duration - delta),
-                  }
-                : c
-            )
-          );
-        }
-      } else if (!mod && e.key === ']') {
-        const clip = timeline.clips.find((c) => c.id === timeline.selectedClipId);
-        if (clip && timeline.playheadTime > clip.startTime + 0.1 && timeline.playheadTime < clip.startTime + clip.duration) {
-          e.preventDefault();
-          const nextDur = Math.max(0.1, timeline.playheadTime - clip.startTime);
-          timeline.editClips((list) =>
-            list.map((c) =>
-              c.id === clip.id
-                ? {
-                    ...c,
-                    duration: nextDur,
-                    outPoint: c.inPoint + nextDur * speedOf(c),
-                  }
-                : c
-            )
-          );
-        }
+      } else if (!mod && (e.key === '[' || e.key === ']')) {
+        e.preventDefault();
+        trimAtPlayhead(e.key === '[' ? 'start' : 'end', false);
+      } else if (!mod && ['q', 'w'].includes(e.key.toLowerCase())) {
+        e.preventDefault();
+        trimAtPlayhead(e.key.toLowerCase() === 'q' ? 'start' : 'end', true);
+      } else if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        nudgeSelected(((e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 10 : 1)) / 30);
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        const points = editPoints(timeline.clips, (timeline.markers ?? []).map((m) => m.time));
+        timeline.setCurrentTime(jumpPoint(points, timeline.playheadTime, e.key === 'ArrowUp' ? -1 : 1));
+      } else if (e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        timeline.setCurrentTime(e.key === 'Home' ? 0 : Math.max(0, ...timeline.clips.map((c) => c.startTime + c.duration)));
+      } else if (!mod && ['+', '=', '-'].includes(e.key)) {
+        e.preventDefault();
+        timeline.setZoom(Math.max(8, Math.min(80, timeline.zoom * (e.key === '-' ? 1 / 1.25 : 1.25))));
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcuts(true);
       } else if (!mod && e.key === '0') {
         e.preventDefault();
         zoomToFit();
@@ -228,6 +262,66 @@ export function Editor() {
   }, [state.isPlaying, playbackSpeed]);
 
   const px = (seconds: number) => seconds * timeline.zoom;
+  // ruler labels stay far enough apart to read at any zoom
+  const tickStep = [1, 2, 5, 10, 15, 30, 60, 120, 300].find((s) => px(s) >= 70) ?? 600;
+  const rowsHeight = timeline.tracks.length * TRACK_HEIGHT;
+
+  // Ctrl+wheel zooms around the pointer; a native listener, because React's cannot prevent the page zoom
+  useEffect(() => {
+    const el = tracksScroll.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const { zoom, setZoom } = useTimelineStore.getState();
+      const x = e.clientX - el.getBoundingClientRect().left;
+      const at = (el.scrollLeft + x) / zoom;
+      setZoom(Math.max(8, Math.min(80, zoom * (e.deltaY < 0 ? 1.15 : 1 / 1.15))));
+      requestAnimationFrame(() => { el.scrollLeft = at * useTimelineStore.getState().zoom - x; });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // keep the playhead in view while playing
+  useEffect(() => {
+    const el = tracksScroll.current;
+    if (!el || !state.isPlaying) return;
+    const x = timeline.playheadTime * timeline.zoom;
+    if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = Math.max(0, x - 40);
+  }, [state.isPlaying, timeline.playheadTime, timeline.zoom]);
+
+  const lockedTrack = (trackId: string) => !!timeline.tracks.find((t) => t.id === trackId)?.locked;
+
+  /** Trims the selected clip at the playhead, or the video under the playhead when the selection is elsewhere. */
+  const trimAtPlayhead = (edge: Edge, ripple: boolean) => {
+    const time = timeline.playheadTime;
+    const under = timeline.clips.filter((c) => !c.compound && !lockedTrack(c.trackId) && time > c.startTime && time < c.startTime + c.duration);
+    const clip = under.find((c) => c.id === timeline.selectedClipId) ?? under.find((c) => c.type === 'video');
+    if (!clip) return;
+    const allTracks = ripple && timeline.syncRipple && timeline.tracks.find((t) => t.id === clip.trackId)?.type === 'video';
+    if (allTracks) timeline.rippleCut(edge === 'start' ? clip.startTime : time, edge === 'start' ? time : clip.startTime + clip.duration);
+    else timeline.editClips((list) => trimToPlayhead(list, clip.id, edge, time, ripple));
+    // after a ripple trim of the start, the cut now sits where the clip begins
+    if (ripple && edge === 'start') timeline.setCurrentTime(clip.startTime);
+  };
+
+  const nudgeSelected = (delta: number) => {
+    const clip = timeline.clips.find((c) => c.id === timeline.selectedClipId);
+    if (!clip || clip.compound || lockedTrack(clip.trackId)) return;
+    const linked = timeline.linkClips && clip.groupId ? timeline.clips.filter((c) => c.groupId === clip.groupId && !lockedTrack(c.trackId)) : [clip];
+    timeline.editClips((list) => nudge(list, new Set(linked.map((c) => c.id)), delta));
+  };
+
+  const startResizeTimeline = () => {
+    const move = (ev: MouseEvent) => setTimelineHeight(Math.max(200, Math.min(window.innerHeight * 0.65, window.innerHeight - ev.clientY)));
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  };
 
   const startScrubRuler = (e: React.PointerEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
@@ -326,6 +420,39 @@ export function Editor() {
             </span>
           </button>
 
+          <div className="ed-menu-wrap" ref={fileMenuRef}>
+            <button
+              className={`ed-menu-trigger ${fileMenuOpen ? 'open' : ''}`}
+              onClick={() => { setMenuOpen(false); setFileMenuOpen((open) => !open); }}
+              aria-expanded={fileMenuOpen}
+              aria-haspopup="menu"
+              aria-label="File menu"
+            >
+              <FileText size={14} />
+              <span>File</span>
+              <ChevronDown size={12} />
+            </button>
+            {fileMenuOpen && (
+              <div className="ed-menu-pop" role="menu" aria-label="File">
+                <button role="menuitem" onClick={() => { setFileMenuOpen(false); newProject(); }}>
+                  <FilePlus2 size={14} /><span>New Project</span>
+                </button>
+                <button role="menuitem" onClick={() => { setFileMenuOpen(false); void openProject(); }}>
+                  <FolderOpen size={14} /><span>Open Project…</span><kbd>Ctrl+O</kbd>
+                </button>
+                <button role="menuitem" onClick={() => { setFileMenuOpen(false); void saveProject(); }}>
+                  <Save size={14} /><span>Save Project</span><kbd>Ctrl+S</kbd>
+                </button>
+                <button role="menuitem" onClick={() => { setFileMenuOpen(false); void saveProject(true); }}>
+                  <Save size={14} /><span>Save Project As…</span><kbd>Ctrl+Shift+S</kbd>
+                </button>
+                <button role="menuitem" onClick={() => { setFileMenuOpen(false); void collectProject(); }}>
+                  <FolderOpen size={14} /><span>Collect &amp; Package…</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           <div className="ed-menu-wrap" ref={menuRef}>
             <button
               className={`ed-menu-trigger ${menuOpen ? 'open' : ''}`}
@@ -340,43 +467,6 @@ export function Editor() {
 
             {menuOpen && (
               <div className="ed-menu-pop" role="menu">
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    newProject();
-                  }}
-                >
-                  <FilePlus2 size={14} /> <span>New Project</span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    void openProject();
-                  }}
-                >
-                  <FolderOpen size={14} /> <span>Open Project…</span> <kbd>⌘O</kbd>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    void saveProject();
-                  }}
-                >
-                  <Save size={14} /> <span>Save</span> <kbd>⌘S</kbd>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    void saveProject(true);
-                  }}
-                >
-                  <Save size={14} /> <span>Save As…</span> <kbd>⇧⌘S</kbd>
-                </button>
-                <div className="ed-menu-divider" />
                 <button
                   role="menuitem"
                   onClick={() => {
@@ -466,8 +556,9 @@ export function Editor() {
         </div>
 
         <div className="top-actions">
+          <LanguageSwitch />
           <button className="export" onClick={() => setShowExport(true)}>
-            <Download size={15} /> Export
+            <Download size={15} /> {tr('Export')}
           </button>
         </div>
       </header>
@@ -484,7 +575,7 @@ export function Editor() {
                 title={t.label}
               >
                 <t.icon size={18} />
-                <span>{t.label}</span>
+                <span>{tr(t.label)}</span>
               </button>
             ))}
           </nav>
@@ -492,7 +583,7 @@ export function Editor() {
           {/* Active Tool Drawer */}
           <div className="ed-drawer">
             <div className="panel-title">
-              <span>{state.activeTab.toUpperCase()}</span>
+              <span>{tr(state.activeTab).toUpperCase()}</span>
               {state.activeTab === 'Media' && (
                 <button
                   className="icon-btn"
@@ -688,9 +779,13 @@ export function Editor() {
 
       {audioGenModal.open && <AudioGenerateModal initialMode={audioGenModal.mode} onClose={() => setAudioGenModal({ open: false })} />}
       {captionsModal.open && <CaptionsModal initialTab={captionsModal.tab} onClose={() => setCaptionsModal({ open: false })} />}
+      {showShortcuts && <ShortcutsModal onClose={() => setShowShortcuts(false)} />}
       {showExport && <ExportModal aspectRatio={state.aspectRatio} onClose={() => setShowExport(false)} />}
+      <RelinkMissingMediaModal />
+      <CrashRecoveryModal />
 
-      <section className="timeline">
+      <section className="timeline" style={{ height: timelineHeight }}>
+        <div className="timeline-resize" role="separator" aria-orientation="horizontal" aria-label="Resize timeline" title="Drag to resize the timeline" onMouseDown={startResizeTimeline} />
         <div className="timeline-toolbar">
           <div className="timeline-title">
             <button className="icon-btn" title="Undo (⌘Z)" onClick={timeline.undo} disabled={!timeline.canUndo()}>
@@ -701,23 +796,23 @@ export function Editor() {
             </button>
             <span className="timeline-sep" />
             <span className="muted timecode">{formatTime(total)}</span>
-            <button className="tool-btn" title="Split at playhead (⌘B)" onClick={timeline.splitClipAtPlayhead}>
-              Split
+            <button className="tool-btn" title="Split at playhead (⌘B)" aria-label="Split" onClick={timeline.splitClipAtPlayhead}>
+              <Scissors size={14} /> <span className="tool-label">{tr('Split')}</span>
             </button>
-            <button className="tool-btn" title="Duplicate selected clip (⌘D)" onClick={timeline.duplicateSelected}>
-              Duplicate
+            <button className="tool-btn" title="Duplicate selected clip (⌘D)" aria-label="Duplicate" onClick={timeline.duplicateSelected}>
+              <Copy size={14} /> <span className="tool-label">{tr('Duplicate')}</span>
             </button>
-            <button className="tool-btn" title="Hold frame for 2s" onClick={() => timeline.freezeFrame()}>
-              Freeze
+            <button className="tool-btn" title="Hold frame for 2s" aria-label="Freeze" onClick={() => timeline.freezeFrame()}>
+              <Snowflake size={14} /> <span className="tool-label">{tr('Freeze')}</span>
             </button>
-            <button className="tool-btn" title="Delete and close gap (⇧⌫)" onClick={timeline.rippleDeleteSelected}>
-              Ripple Del
+            <button className="tool-btn" title="Delete and close gap (⇧⌫)" aria-label="Ripple Del" onClick={timeline.rippleDeleteSelected}>
+              <ListX size={14} /> <span className="tool-label">{tr('Ripple Del')}</span>
             </button>
-            <button className="tool-btn" title="Close gaps on active track" onClick={() => timeline.closeTrackGaps(selectedTrackId)}>
-              Close Gaps
+            <button className="tool-btn" title="Close gaps on active track" aria-label="Close Gaps" onClick={() => timeline.closeTrackGaps(selectedTrackId)}>
+              <FoldHorizontal size={14} /> <span className="tool-label">{tr('Close Gaps')}</span>
             </button>
-            <button className="tool-btn" title="Delete selected (⌫)" onClick={timeline.deleteSelected}>
-              Delete
+            <button className="tool-btn" title="Delete selected (⌫)" aria-label="Delete" onClick={timeline.deleteSelected}>
+              <Trash2 size={14} /> <span className="tool-label">{tr('Delete')}</span>
             </button>
           </div>
 
@@ -744,19 +839,40 @@ export function Editor() {
               title="Move linked clips together (⌘G)"
               onClick={timeline.toggleLinkClips}
             >
-              {timeline.linkClips ? <Link2 size={14} /> : <Unlink2 size={14} />} Link
+              {timeline.linkClips ? <Link2 size={14} /> : <Unlink2 size={14} />} {tr('Link')}
+            </button>
+            <button
+              className={timeline.syncRipple ? 'tool-btn active-tool' : 'tool-btn'}
+              aria-pressed={timeline.syncRipple}
+              title="Ripple all tracks: cutting video also cuts and moves captions, voiceover and music"
+              onClick={timeline.toggleSyncRipple}
+            >
+              <Layers size={14} /> {tr('Sync')}
             </button>
             <button className={timeline.snapEnabled ? 'tool-btn active-tool' : 'tool-btn'} onClick={timeline.toggleSnap}>
-              Snap
+              {tr('Snap')}
             </button>
+            <span className="timeline-sep" />
+            <TimelineExtraTools />
+            <span className="timeline-sep" />
             <button className="tool-btn" title="Toggle beat marker at playhead (M)" onClick={() => timeline.toggleBeatMarker(timeline.playheadTime)}>
-              Beat
+              {tr('Beat')}
             </button>
-            <Button disabled={detectingBeats} onClick={() => void runRealBeatDetection()}>
-              {detectingBeats ? 'Analyzing…' : 'Detect Beats'}
-            </Button>
+            <button className="tool-btn" disabled={detectingBeats} onClick={() => void runRealBeatDetection()}>
+              {tr(detectingBeats ? 'Analyzing…' : 'Detect Beats')}
+            </button>
+            <button className="tool-btn" title="Keep the detected beats as timeline markers" disabled={!timeline.beatMarkers.length} onClick={() => timeline.markBeats()}>
+              {tr('Mark Beats')}
+            </button>
+            <button className="tool-btn" title="Cut the selected clip on each beat (undo with Ctrl+Z)" disabled={!timeline.beatMarkers.length || !timeline.selectedClipId} onClick={() => timeline.cutToBeats()}>
+              {tr('Cut to Beats')}
+            </button>
+            <span className="timeline-sep" />
             <button className="tool-btn" title="Zoom to fit timeline" onClick={zoomToFit}>
-              Fit
+              {tr('Fit')}
+            </button>
+            <button className="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShowShortcuts(true)}>
+              <Keyboard size={16} />
             </button>
             <button className="icon-btn" title="Timeline zoom" onClick={zoomToFit}>
               <ZoomIn size={16} />
@@ -766,31 +882,38 @@ export function Editor() {
         </div>
 
         <div className="timeline-body">
-          <div className="track-labels">
+          <div className="track-labels" ref={trackLabels} onWheel={(e) => tracksScroll.current?.scrollBy({ top: e.deltaY })}>
+            <div className="track-labels-head">{tr('Tracks')}</div>
             {timeline.tracks.map((t) => (
-              <div className="track-label" key={t.id}>
-                <span title={t.name}>{t.name.toUpperCase()}</span>
-                <button title="Mute" className={t.muted ? 'active-tool' : ''} aria-pressed={!!t.muted} onClick={() => timeline.toggleTrack(t.id, 'muted')}>
-                  M
+              <div className={`track-label kind-${t.type}`} key={t.id}>
+                <span title={t.name}>{t.name}</span>
+                <button title={t.muted ? 'Unmute' : 'Mute'} className={t.muted ? 'active-tool' : ''} aria-pressed={!!t.muted} onClick={() => timeline.toggleTrack(t.id, 'muted')}>
+                  {t.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
                 </button>
-                <button title="Hide" className={t.hidden ? 'active-tool' : ''} aria-pressed={!!t.hidden} onClick={() => timeline.toggleTrack(t.id, 'hidden')}>
-                  ◉
+                <button title={t.hidden ? 'Show' : 'Hide'} className={t.hidden ? 'active-tool' : ''} aria-pressed={!!t.hidden} onClick={() => timeline.toggleTrack(t.id, 'hidden')}>
+                  {t.hidden ? <EyeOff size={13} /> : <Eye size={13} />}
                 </button>
-                <button title="Lock" className={t.locked ? 'active-tool' : ''} aria-pressed={!!t.locked} onClick={() => timeline.toggleTrack(t.id, 'locked')}>
-                  ⌑
+                <button title={t.locked ? 'Unlock' : 'Lock'} className={t.locked ? 'active-tool' : ''} aria-pressed={!!t.locked} onClick={() => timeline.toggleTrack(t.id, 'locked')}>
+                  {t.locked ? <Lock size={13} /> : <LockOpen size={13} />}
                 </button>
                 {timeline.tracks.length > 1 && (
-                  <button title="Remove track" onClick={() => timeline.removeTrack(t.id)}>
-                    <Trash2 size={11} />
+                  <button className="track-remove" title="Remove track" onClick={() => timeline.removeTrack(t.id)}>
+                    <Trash2 size={12} />
                   </button>
                 )}
               </div>
             ))}
           </div>
 
-          <div className="tracks" ref={tracksScroll}>
+          <div
+            className="tracks"
+            ref={tracksScroll}
+            style={{ '--tick': `${px(tickStep)}px` } as React.CSSProperties}
+            onScroll={(e) => { if (trackLabels.current) trackLabels.current.scrollTop = e.currentTarget.scrollTop; }}
+          >
             <div className="ruler" style={{ width: px(total) }} onPointerDown={startScrubRuler}>
-              {Array.from({ length: Math.ceil(total / 5) }, (_, i) => i * 5).map((x) => (
+              <TimelineMarkerFlags px={px} />
+              {Array.from({ length: Math.ceil(total / tickStep) }, (_, i) => i * tickStep).map((x) => (
                 <span style={{ left: px(x) }} key={x}>
                   {formatTime(x)}
                 </span>
@@ -809,7 +932,7 @@ export function Editor() {
                 onDrop={(e) => handleDrop(e, track.id)}
               >
                 {timeline.clips
-                  .filter((c) => c.trackId === track.id)
+                  .filter((c) => c.trackId === track.id && !c.compound)
                   .map((c) => (
                     <TimelineClip
                       clip={c}
@@ -817,15 +940,16 @@ export function Editor() {
                       onVoiceoverFromSubtitle={() => setCaptionsModal({ open: true, tab: 'voiceover' })}
                     />
                   ))}
+                <CompoundBlocks clips={timeline.clips.filter((c) => c.trackId === track.id)} />
               </div>
             ))}
-            <div className="beat-markers">
+            <div className="beat-markers" style={{ height: rowsHeight }}>
               {timeline.beatMarkers.map((b) => (
                 <i key={b} style={{ left: px(b) }} />
               ))}
             </div>
-            <div className="snap-guide" style={{ left: timeline.snapGuide === null ? -10 : px(timeline.snapGuide) }} />
-            <div className="playhead" style={{ left: px(timeline.playheadTime) }}>
+            <div className="snap-guide" style={{ left: timeline.snapGuide === null ? -10 : px(timeline.snapGuide), height: rowsHeight }} />
+            <div className="playhead" style={{ left: px(timeline.playheadTime), height: rowsHeight }}>
               <span />
             </div>
           </div>

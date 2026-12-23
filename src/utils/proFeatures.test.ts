@@ -3,6 +3,45 @@ import { translateSubtitlesBatch } from '../../electron/translateSubtitles';
 import { useTimelineStore } from '../store/useTimelineStore';
 
 describe('translateSubtitlesBatch', () => {
+  it('sends Google several lines in one request', async () => {
+    let calls = 0;
+    const fetchImpl = (async (url: string) => {
+      calls++;
+      const lines = new URL(url).searchParams.get('q')!.split('\n');
+      return { ok: true, json: async () => [lines.map((l, n) => [`km:${l}${n < lines.length - 1 ? '\n' : ''}`])] };
+    }) as unknown as typeof fetch;
+    const items = Array.from({ length: 25 }, (_, n) => ({ id: String(n), text: `line ${n}` }));
+    const res = await translateSubtitlesBatch({ items, sourceLang: 'en', targetLang: 'km', provider: 'google' }, fetchImpl);
+    expect(calls).toBe(2);
+    expect(res.items[24].translated).toBe('km:line 24');
+  });
+
+  it('stops asking once Google refuses this computer', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => { calls++; return { ok: false, status: 429 }; }) as unknown as typeof fetch;
+    const items = Array.from({ length: 100 }, (_, n) => ({ id: String(n), text: `line ${n}` }));
+    const res = await translateSubtitlesBatch({ items, sourceLang: 'en', targetLang: 'km', provider: 'google' }, fetchImpl);
+    expect(calls).toBeLessThanOrEqual(2);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('blocking this computer');
+  });
+
+  it('asks the chosen AI for the chosen language', async () => {
+    const bodies: any[] = [];
+    const fetchImpl = (async (_url: string, init: any) => {
+      bodies.push(JSON.parse(init.body));
+      return { ok: true, json: async () => ({ stop_reason: 'end_turn', content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: 'Hello' }] }) };
+    }) as unknown as typeof fetch;
+    const res = await translateSubtitlesBatch({
+      items: [{ id: '1', text: 'សួស្តី' }], sourceLang: 'km', targetLang: 'en', provider: 'anthropic',
+      route: { primaryProvider: 'gemini', fallbackOrder: ['google'], timeoutMs: 5000, retries: 0 },
+      providerCredentials: { anthropic: 'test-key' },
+    }, fetchImpl);
+    expect(res.items).toEqual([{ id: '1', translated: 'Hello' }]);
+    expect(bodies[0].model).toBe('claude-haiku-5-5');
+    expect(bodies[0].system).toContain('from Khmer into natural conversational English');
+  });
+
   it('translates Khmer and English lines in batch', async () => {
     const mockFetch = (async (url: string) => ({
       ok: true,

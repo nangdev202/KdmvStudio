@@ -23,7 +23,7 @@ const templates: {
   {
     name: 'Khmer Dubbed Short',
     tag: 'Khmer 9:16',
-    about: 'Vertical short pre-styled for Noto Sans Khmer captions and voiceover.',
+    about: 'Vertical short pre-styled for Kantumruy Pro captions and voiceover.',
     ratio: '9:16',
     clips: () => [
       textClip('Khmer title', 0, 3, { text: 'សួស្តីអ្នកទាំងអស់គ្នា', y: -540 }),

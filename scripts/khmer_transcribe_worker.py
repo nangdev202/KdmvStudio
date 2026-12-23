@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -45,7 +46,54 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("ASR_DEVICE", "auto"),
         help="Device: auto, cpu, or cuda.",
     )
+    parser.add_argument(
+        "--speakers",
+        action="store_true",
+        help="Label speakers with pyannote.audio (needs HF_TOKEN).",
+    )
     return parser.parse_args()
+
+
+def probability(avg_logprob: Any) -> float | None:
+    """Whisper's mean log probability as a 0..1 confidence."""
+    if avg_logprob is None:
+        return None
+    return round(max(0.0, min(1.0, math.exp(float(avg_logprob)))), 3)
+
+
+def speaker_turns(audio_path: Path, device: str) -> tuple[list[tuple[float, float, str]], str | None]:
+    """Who speaks when, and why not if it could not be worked out."""
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        return [], "Speaker labels need an HF_TOKEN with access to pyannote/speaker-diarization-3.1."
+    try:
+        from pyannote.audio import Pipeline  # type: ignore
+    except ImportError:
+        return [], "Speaker labels need pyannote.audio (pip install pyannote.audio)."
+    try:
+        pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1", use_auth_token=token)
+        if device == "cuda":
+            import torch  # type: ignore
+
+            pipeline.to(torch.device("cuda"))
+        found = pipeline(str(audio_path))
+        return [(t.start, t.end, str(name)) for t, _, name in found.itertracks(yield_label=True)], None
+    except Exception as error:  # the captions are still worth having
+        return [], f"Speaker labels failed: {type(error).__name__}"
+
+
+def label_speakers(segments: list[dict[str, Any]], turns: list[tuple[float, float, str]]) -> None:
+    """Gives each segment the speaker who talks most during it, numbered 1, 2, ... as they first appear."""
+    numbers: dict[str, str] = {}
+    for segment in segments:
+        shared: dict[str, float] = {}
+        for start, end, name in turns:
+            overlap = min(end, segment["endSec"]) - max(start, segment["startSec"])
+            if overlap > 0:
+                shared[name] = shared.get(name, 0.0) + overlap
+        if shared:
+            who = max(shared, key=lambda name: shared[name])
+            segment["speakerId"] = numbers.setdefault(who, str(len(numbers) + 1))
 
 
 def find_stem_file(stem_dir: Path, stem_name: str) -> Path | None:
@@ -155,7 +203,7 @@ def transcribe_with_faster_whisper(
                 "endSec": round(float(seg.end), 3),
                 "text": text,
                 "words": words,
-                "confidence": round(float(getattr(seg, "avg_logprob", 0.0)), 3),
+                "confidence": probability(getattr(seg, "avg_logprob", None)),
             }
         )
     return output, detected_lang
@@ -208,6 +256,7 @@ def transcribe_with_whisper(
                 "endSec": round(end, 3),
                 "text": text,
                 "words": words,
+                "confidence": probability(seg.get("avg_logprob")),
             }
         )
     return output, detected_lang
@@ -276,6 +325,11 @@ def main() -> int:
         "detectedLanguage": detected_lang,
         "segments": segments,
     }
+    if args.speakers:
+        turns, problem = speaker_turns(vocals_path, args.device)
+        label_speakers(segments, turns)
+        if problem:
+            payload["warnings"] = [problem]
     if accompaniment_path is not None:
         payload["vocalsPath"] = str(vocals_path)
         payload["accompanimentPath"] = str(accompaniment_path)

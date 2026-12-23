@@ -1,4 +1,5 @@
-import { useRef } from 'react';
+import { tr } from '../../i18n';
+import { useRef, useState } from 'react';
 import { Download, Upload } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { useTimelineStore } from '../../store/useTimelineStore';
@@ -12,6 +13,8 @@ import type { TimelineClipState } from '../../types/editor';
 export function ImportExport({ layout, preset, onStatus }: { layout: CaptionLayout; preset: CaptionPreset; onStatus: (text: string) => void }) {
   const input = useRef<HTMLInputElement>(null);
   const hasText = useTimelineStore((s) => s.clips.some((c) => c.type === 'text'));
+  const [highlightMode,setHighlightMode]=useState<'none'|'word'|'phrase'|'segment'>('word');
+  const [highlightColor,setHighlightColor]=useState('#00C4CC');
 
   const load = async (file: File) => {
     let content: string;
@@ -50,7 +53,7 @@ export function ImportExport({ layout, preset, onStatus }: { layout: CaptionLayo
 
   const save = async (format: 'srt' | 'ass') => {
     const text = useTimelineStore.getState().clips.filter((c) => c.type === 'text');
-    const content = format === 'srt' ? generateSrtSubtitles(text) : generateAssSubtitles({ clips: text, resolution: { width: 1920, height: 1080 } });
+    const content = format === 'srt' ? generateSrtSubtitles(text) : generateAssSubtitles({ clips: text, resolution: { width: 1920, height: 1080 } },{highlightMode,highlightColor});
     if (!window.kdmv) return onStatus('Saving works only in the desktop app.');
     const result = await window.kdmv.exportCaptions({ content, format });
     if (result.ok) onStatus(`Saved to ${result.filePath}`);
@@ -70,15 +73,17 @@ export function ImportExport({ layout, preset, onStatus }: { layout: CaptionLayo
         }}
       />
       <Button onClick={() => input.current?.click()}>
-        <Upload size={13} /> Import .srt
+        <Upload size={13} />{' '}{tr("Import .srt")}
       </Button>
       {hasText && (
         <>
+          <select className="design-select" aria-label={tr("ASS highlight export mode")} value={highlightMode} onChange={e=>setHighlightMode(e.target.value as 'none'|'word'|'phrase'|'segment')}><option value="none">{tr("No highlight")}</option><option value="word">{tr("Word highlight")}</option><option value="phrase">{tr("Phrase highlight")}</option><option value="segment">{tr("Segment highlight")}</option></select>
+          {highlightMode!=='none'&&<input type="color" aria-label={tr("ASS highlight color")} title={tr("Highlight color")} value={highlightColor} onChange={e=>setHighlightColor(e.target.value)}/>}
           <Button onClick={() => void save('srt')}>
-            <Download size={13} /> Save .srt
+            <Download size={13} />{' '}{tr("Save .srt")}
           </Button>
           <Button onClick={() => void save('ass')}>
-            <Download size={13} /> Save .ass
+            <Download size={13} />{' '}{tr("Save .ass")}
           </Button>
         </>
       )}

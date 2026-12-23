@@ -2,6 +2,9 @@ import { useScrub } from '../hooks/useScrub';
 import { PanelSection } from './ui/PanelSection';
 import { SliderInput } from './ui/SliderInput';
 import { Button } from './ui/Button';
+import { LoudnessPanel } from './LoudnessPanel';
+import { AudioCleanupSection } from './AudioCleanupSection';
+import { classifyAudioRole } from '../utils/audioRoleBadge';
 import { useTimelineStore } from '../store/useTimelineStore';
 import type { VoiceEffectPreset } from '../types/editor';
 
@@ -19,6 +22,9 @@ export function AudioPanel({ clipId }: { clipId: string }) {
   const c = useTimelineStore((s) => s.clips.find((x) => x.id === clipId))!;
   const update = useTimelineStore((s) => s.updateProperties);
   const preview = useTimelineStore((s) => s.previewProperties);
+  const setRole = useTimelineStore((s) => s.setClipAudioRole);
+  const track = useTimelineStore((s) => s.tracks.find((t) => t.id === c.trackId));
+  const role = track && classifyAudioRole(track, c as unknown as Parameters<typeof classifyAudioRole>[1]);
   const { scrub, commit } = useScrub();
 
   return (
@@ -36,6 +42,11 @@ export function AudioPanel({ clipId }: { clipId: string }) {
             {c.normalizeAudio ? 'Loudness On' : 'Normalize'}
           </Button>
         </div>
+        <AudioCleanupSection clipId={clipId} />
+      </PanelSection>
+
+      <PanelSection title="Mastering (whole timeline)">
+        <LoudnessPanel />
       </PanelSection>
 
       <PanelSection title="Voice Effects">
@@ -56,9 +67,13 @@ export function AudioPanel({ clipId }: { clipId: string }) {
         <SliderInput label="Duck Amount %" value={c.duckAmount ?? 60} min={0} max={100} onCommit={commit} onChange={(v) => scrub(() => preview(clipId, { duckAmount: v }))} />
         <SliderInput label="Attack ms" value={c.duckAttackMs ?? 20} min={1} max={500} onCommit={commit} onChange={(v) => scrub(() => preview(clipId, { duckAttackMs: v }))} />
         <SliderInput label="Release ms" value={c.duckReleaseMs ?? 300} min={10} max={2000} onCommit={commit} onChange={(v) => scrub(() => preview(clipId, { duckReleaseMs: v }))} />
-        <Button variant={c.audioRole === 'music' ? 'primary' : 'secondary'} onClick={() => update(clipId, { audioRole: c.audioRole === 'music' ? 'dialogue' : 'music' })}>
-          {c.audioRole === 'music' ? 'Music (ducked)' : 'Voice / dialogue'}
-        </Button>
+        <div className="modal-actions" role="group" aria-label="Audio bus">
+          {([['dialogue', 'VO'], ['music', 'BGM (ducked)'], ['sfx', 'SFX']] as const).map(([id, label]) => (
+            <Button key={id} variant={role === id ? 'primary' : 'secondary'} onClick={() => setRole(clipId, id)}>
+              {label}
+            </Button>
+          ))}
+        </div>
       </PanelSection>
     </>
   );

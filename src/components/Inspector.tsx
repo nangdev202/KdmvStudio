@@ -18,6 +18,7 @@ import { TextPanel } from './TextPanel';
 import { AdjustmentPanel } from './AdjustmentPanel';
 import { FilterPanel } from './FilterPanel';
 import { AutoDuckingSection } from './inspector/AutoDuckingSection';
+import { LutSection } from './inspector/LutSection';
 
 type Tab = 'Video' | 'Text' | 'Audio' | 'Speed' | 'Effect';
 type TransformKey = 'x' | 'y' | 'scale' | 'rotation' | 'opacity';
@@ -117,6 +118,7 @@ export function Inspector() {
             <>
               <AdjustmentPanel clipId={clip.id} />
               <FilterPanel clipId={clip.id} />
+              <LutSection key={clip.id} clipId={clip.id} />
               {mediaKind(clip.src) === 'image' && <SmartTools clipId={clip.id} />}
               <EffectsSection clipId={clip.id} />
               <ChromaKeySection clipId={clip.id} />
@@ -127,7 +129,12 @@ export function Inspector() {
           <KeyframeInspector clipId={clip.id} />
         </>
       )}
-      {tab === 'Effect' && <EffectsSection clipId={clip.id} />}
+      {tab === 'Effect' && (
+        <>
+          <LutSection key={clip.id} clipId={clip.id} />
+          <EffectsSection clipId={clip.id} />
+        </>
+      )}
       {tab === 'Text' && <TextPanel clipId={clip.id} />}
       {tab === 'Audio' && (
         <>

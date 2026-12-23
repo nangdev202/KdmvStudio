@@ -19,8 +19,18 @@ jobs:
         with:
           node-version: 26
           cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: npm ci
+      - run: npm run typecheck
       - run: npm test
+      - name: Compile Python workers
+        run: python -m py_compile scripts/tts_worker.py scripts/translator_worker.py scripts/khmer_transcribe_worker.py
+      - name: Worker framing and stale-name checks
+        run: npm run test:smoke
+        env:
+          KDMV_PYTHON: python
       - run: npm run build
 
   docker-web:
@@ -30,3 +40,31 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Docker web target
         run: docker build --target web -t kdmv-studio-web .
+
+  native-package:
+    name: Package ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win
+          - os: macos-latest
+            target: mac
+          - os: ubuntu-latest
+            target: linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run dist:${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kdmv-studio-${{ matrix.target }}-${{ github.sha }}
+          path: release/**
+          if-no-files-found: error

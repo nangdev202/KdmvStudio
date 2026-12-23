@@ -8,10 +8,19 @@ import { mediaKind } from '../utils/media';
 import { Waveform } from './Waveform';
 import { getAudioRoleBadgeMeta } from '../utils/audioRoleBadge';
 import { ClipContextMenu } from './timeline/ClipContextMenu';
+import { useDubSync } from '../hooks/useDubSync';
 
 function sourceLength(clip: TimelineClipState) {
   if (clip.type === 'text' || clip.type === 'effect' || mediaKind(clip.src) === 'image') return Infinity;
   return useMediaStore.getState().items.find(i => i.path === clip.src)?.duration ?? Math.max(clip.outPoint, clip.inPoint + clip.duration * speedOf(clip));
+}
+
+/** Marks a voiceover that no longer matches its subtitle. */
+function OutOfSyncBadge({ subtitleId }: { subtitleId: string }) {
+  const state = useDubSync().get(subtitleId);
+  if (!state) return null;
+  const why = state === 'content' ? 'The words or voice changed: regenerate it' : 'The timing changed: re-align or regenerate it';
+  return <span className="clip-out-of-sync" role="status" title={why}>out-of-sync</span>;
 }
 
 export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSubtitle }: { clip: TimelineClipState; onVoiceoverFromSubtitle?: () => void }) {
@@ -24,6 +33,7 @@ export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSu
   const [trimming, setTrimming] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const grab = useRef(0);
+  const inSelection = useTimelineStore(s => s.selection.includes(clip.id));
   const select = () => { useTimelineStore.getState().selectClip(clip.id); useEditorStore.getState().selectClip(clip.id); };
 
   const startTrim = (e: React.PointerEvent, edge: Edge) => {
@@ -38,10 +48,11 @@ export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSu
     const origin = edge === 'start' ? clip.startTime : clip.startTime + clip.duration;
     const before = useTimelineStore.getState();
     const points = before.snapEnabled ? [before.playheadTime, ...before.beatMarkers, ...before.clips.filter(c => c.id !== clip.id).flatMap(c => [c.startTime, c.startTime + c.duration])] : [];
+    points.push(...before.markers.map(m => m.time));
     const move = (ev: PointerEvent) => {
       const time = origin + (ev.clientX - originX) / zoom;
       const near = points.find(p => Math.abs(p - time) < 8 / zoom);
-      useTimelineStore.getState().previewTrim(original, edge, near ?? time, length);
+      useTimelineStore.getState().previewTrim(original, edge, near ?? time, length, before.clips, sourceLength);
     };
     const end = () => {
       window.removeEventListener('pointermove', move);
@@ -55,8 +66,8 @@ export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSu
     window.addEventListener('pointercancel', end);
   };
 
-  return <div className={`clip ${selected ? 'selected' : ''} ${trimming ? 'trimming' : ''}`} draggable={!trimming && !locked}
-    style={{ left: clip.startTime * zoom, width: clip.duration * zoom, background: clip.color }} onClick={select}
+  return <div className={`clip ${selected || inSelection ? 'selected' : ''} ${trimming ? 'trimming' : ''} ${roleMeta ? 'has-role' : ''}`} draggable={!trimming && !locked}
+    style={{ left: clip.startTime * zoom, width: clip.duration * zoom, background: clip.color }} onClick={e => { if (e.ctrlKey || e.metaKey) return useTimelineStore.getState().toggleInSelection(clip.id); select(); }}
     onDragStart={e => { grab.current = e.clientX - e.currentTarget.getBoundingClientRect().left; }}
     onContextMenu={e => { if (!track) return; e.preventDefault(); e.stopPropagation(); select(); setMenu({ x: e.clientX, y: e.clientY }); }}
     onDragEnd={e => {
@@ -64,8 +75,9 @@ export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSu
       if (box && e.clientX) useTimelineStore.getState().moveClip(clip.id, Math.max(0, (e.clientX - grab.current - box.left) / zoom));
     }}>
     {roleMeta && <span title={`${roleMeta.label}: ${clip.name}`} style={{ opacity: track?.muted ? .5 : 1, position: 'absolute', top: 3, left: 4, height: 19, padding: '0 5px', display: 'inline-flex', alignItems: 'center', border: `1px solid ${roleMeta.borderHex}`, background: roleMeta.bgHex, color: roleMeta.textHex, borderRadius: 4, fontSize: 10, lineHeight: '18px', whiteSpace: 'nowrap', pointerEvents: 'none', zIndex: 2 }}>{clip.duration * zoom < 76 ? roleMeta.shortLabel : roleMeta.label}</span>}
+    {clip.id.startsWith('vo-') && <OutOfSyncBadge subtitleId={clip.id.slice(3)} />}
     {clip.groupId && <span className="clip-link-badge" title="Linked group">⛓</span>}
-    <b style={{ marginTop: roleMeta ? 20 : undefined }}>{clip.name}</b>
+    <b title={clip.name}>{clip.name}</b>
     <small>{clip.type === 'audio' ? '♪ waveform' : clip.type === 'text' ? 'Aa subtitle' : clip.type === 'effect' ? '✦ effect' : `${clip.duration.toFixed(1)}s`}</small>
     {selected && <div className="clip-keyframes">{(clip.transform.keyframes ?? []).map(k =>
       <i key={k.id} title={`${k.property} ${k.time.toFixed(2)}s`} style={{ left: `${(k.time / clip.duration) * 100}%` }}

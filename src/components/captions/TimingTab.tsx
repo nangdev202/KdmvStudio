@@ -1,3 +1,4 @@
+import { tr, trMessage, plural } from '../../i18n';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { PanelSection } from '../ui/PanelSection';
 import { SliderInput } from '../ui/SliderInput';
@@ -48,16 +49,16 @@ export function TimingTab({ captions, targets, scope, onStatus, children }: Prop
   };
 
   return <>
-    <PanelSection title="Time offset">
-      <SliderInput label="Time offset" value={offset} min={-5} max={5} step={0.1} suffix="s" onChange={scrub} onCommit={commit} />
-      <p className="muted">Shifts {scope} when you let go of the slider.</p>
+    <PanelSection title={tr("Time offset")}>
+      <SliderInput label={tr("Time offset")} value={offset} min={-5} max={5} step={0.1} suffix="s" onChange={scrub} onCommit={commit} />
+      <p className="muted">{tr("Shifts")}{' '}{trMessage(scope)}{' '}{tr("when you let go of the slider.")}</p>
     </PanelSection>
     {children}
-    <PanelSection title="Pauses">
-      <Button disabled={captions.length < 2} onClick={() => { setScanned(true); setKept(new Set()); onStatus(''); }}>Detect Pauses / Filler Words</Button>
-      {scanned && !pauses.length && <p className="muted">No gaps longer than {PAUSE_SEC}s between captions. Filler words are listed in the Edit tab.</p>}
+    <PanelSection title={tr("Pauses")}>
+      <Button disabled={captions.length < 2} onClick={() => { setScanned(true); setKept(new Set()); onStatus(''); }}>{tr("Detect Pauses / Filler Words")}</Button>
+      {scanned && !pauses.length && <p className="muted">{tr("No gaps longer than")}{' '}{PAUSE_SEC}{tr("s between captions. Filler words are listed in the Edit tab.")}</p>}
       {pauses.length > 0 && <>
-        <p className="muted">A gap between captions can still hold music or unrecognised speech. Cutting removes that time from video and audio too. Filler words are listed in the Edit tab.</p>
+        <p className="muted">{tr("A gap between captions can still hold music or unrecognised speech. Cutting removes that time from video and audio too. Filler words are listed in the Edit tab.")}</p>
         {pauses.map(p => <label className="speaker-row" key={keyOf(p.start)}>
           <span className="timecode">{formatTime(p.start)} · {(p.end - p.start).toFixed(1)}s</span>
           <input type="checkbox" checked={!kept.has(keyOf(p.start))} onChange={e => {
@@ -67,8 +68,8 @@ export function TimingTab({ captions, targets, scope, onStatus, children }: Prop
           }} />
         </label>)}
         <div className="modal-actions">
-          <Button disabled={!chosen.length} onClick={() => cut(KEEP_SEC)}>Trim to {KEEP_SEC}s</Button>
-          <Button disabled={!chosen.length} onClick={() => cut(0)}>Delete {chosen.length} pause{chosen.length === 1 ? '' : 's'}</Button>
+          <Button disabled={!chosen.length} onClick={() => cut(KEEP_SEC)}>{tr("Trim to")}{' '}{KEEP_SEC}s</Button>
+          <Button disabled={!chosen.length} onClick={() => cut(0)}>{tr("Delete")}{' '}{chosen.length}{' '}{tr("pause")}{plural(chosen.length)}</Button>
         </div>
       </>}
     </PanelSection>

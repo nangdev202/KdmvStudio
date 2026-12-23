@@ -40,7 +40,16 @@ describe('export arguments', () => {
     expect(text).toContain('trim=end_frame=1');
     expect(text).not.toContain('atrim=start');
   });
+  it('exports speed curves with matching segmented video and pitch-preserving audio timing',()=>{
+    const curve={mode:'curve',speed:1,reversed:false,preset:'Reset',points:[{x:0,y:.5},{x:.5,y:2},{x:1,y:.5}]};
+    const text=graph(build([clip('curve','video',0,{speedConfig:curve})]));
+    expect(text).toContain('concat=n=24:v=1:a=0[vcurve0]');
+    expect(text).toContain('concat=n=24:v=0:a=1[acurve0]');
+    expect(text).toContain('split=24');expect(text).toContain('asplit=24');
+    expect(text).toContain('atempo=');
+    expect(unsupported({clips:[clip('curve','video',0,{speedConfig:curve})]})).toEqual([]);
+  });
   it('names effects it cannot render', () => {
-    expect(unsupported({ clips: [clip('a', 'video', 0, { mask: { shape: 'circle' } })] })).toEqual(['masks']);
+    expect(unsupported({ clips: [clip('a', 'video', 0, { mask: { shape: 'circle' } })] })).toEqual([]); // masks are drawn now
   });
 });

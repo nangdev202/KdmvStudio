@@ -9,13 +9,14 @@ import {
   TTS_LANGUAGE_LABELS,
   TTS_VOICES,
   type AudioGenMode,
-  type AudioGenRequest,
   type TtsLanguage,
 } from '../types/audioGen';
 import { useMediaStore } from '../store/useMediaStore';
 import { isCaption } from '../utils/captionEdit';
 import { SubtitleVoiceoverTab } from './captions/SubtitleVoiceoverTab';
 import { mediaUrl } from '../utils/media';
+import { speak } from '../utils/speak';
+import { VoiceProviderSelect } from './AiProviderControls';
 
 const LANGUAGES = Object.keys(TTS_LANGUAGE_LABELS) as TtsLanguage[];
 
@@ -55,10 +56,9 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     setPreviewing(true);
     setError('');
     try {
-      const result = await window.kdmv.generateAudio({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch });
-      if (!result.ok || !result.filePath) throw new Error(result.error ?? 'Preview failed.');
+      const { value: result } = await speak({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch });
       previewAudioRef.current?.pause();
-      const audio = new Audio(mediaUrl(result.filePath));
+      const audio = new Audio(mediaUrl(result.filePath!));
       previewAudioRef.current = audio;
       await audio.play();
     } catch (e) {
@@ -74,11 +74,10 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     setBusy(true);
     setError('');
     try {
-      const req: AudioGenRequest =
+      const result =
         mode === 'tts'
-          ? { mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch }
-          : { mode, prompt, durationSec: duration, mood, role: mode };
-      const result = await window.kdmv.generateAudio(req);
+          ? (await speak({ mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch })).value
+          : await window.kdmv.generateAudio({ mode, prompt, durationSec: duration, mood, role: mode });
       if (!result.ok || !result.filePath) throw new Error(result.error ?? 'No audio was made.');
       await useMediaStore.getState().importPaths([result.filePath]);
       const item = useMediaStore.getState().items.find((i) => i.path === result.filePath);

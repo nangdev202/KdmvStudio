@@ -7,7 +7,69 @@ import type {
   SubtitleTtsBatchRequest,
   SubtitleTtsBatchResult,
   SubtitleTtsProgress,
+  TtsErrorCode,
+  TtsSynthesizeRequest,
+  TtsSynthesizeResult,
+  TtsProviderId,
 } from '../src/types/audioGen';
+import type { SpeakerVoiceProfile } from '../src/types/audioGen';
+import { synthesizeRemoteVoice, type RemoteVoiceOptions } from './voxcpmRemote.ts';
+import { runCapabilityRoute } from '../src/utils/aiRouterService.ts';
+
+/** Selects the configured TTS worker path, falling back to the bundled canonical worker. */
+export function resolveTtsWorkerPath(configuredPath?: string, bundledPath = ''): string {
+  return configuredPath?.trim() || bundledPath;
+}
+
+type TtsProvider = { id: TtsProviderId; generate(text: string, out: string, profile?: SpeakerVoiceProfile, signal?: AbortSignal, request?: Partial<TtsSynthesizeRequest>): Promise<{durationSec?:number;sampleRate?:number;device?:string;filePath?:string}>; health?(signal?:AbortSignal): Promise<{ok:boolean; device?:string; error?:string; errorCode?:TtsErrorCode; loaded?:boolean}> };
+let localWorker: ReturnType<typeof spawn> | undefined;
+let workerBuffer = '';
+/** The first line also loads the model, and a small GPU is slow. Cutting it off early only reloads it again. */
+const LOCAL_VOX_TIMEOUT_MS = 900_000;
+const workerPending=new Map<string,{resolve:(v:any)=>void;reject:(e:Error)=>void;timer:ReturnType<typeof setTimeout>;signal?:AbortSignal;abort?:()=>void}>();
+const activeProviderControllers=new Set<AbortController>();
+const errorCode=(value:unknown):TtsErrorCode=>['MODEL_MISSING','VRAM_INSUFFICIENT','WORKER_CRASHED','TIMEOUT','CANCELLED','REMOTE_UNAVAILABLE'].includes(String(value))?value as TtsErrorCode:'UNKNOWN';
+export function mapTtsErrorCode(code?:string,message=''):TtsErrorCode {
+  if(code)return errorCode(code);
+  const lower=message.toLowerCase();
+  if(lower.includes('timeout')||lower.includes('timed out'))return 'TIMEOUT';
+  if(lower.includes('out of memory')||lower.includes('vram'))return 'VRAM_INSUFFICIENT';
+  if(lower.includes('model')&&(/missing|not found|not installed/.test(lower)))return 'MODEL_MISSING';
+  if(lower.includes('worker')||lower.includes('python was not found'))return 'WORKER_CRASHED';
+  return 'UNKNOWN';
+}
+export function cancelLocalTts() {
+  localWorker?.kill(); localWorker=undefined; workerBuffer='';
+  for(const controller of activeProviderControllers)controller.abort();activeProviderControllers.clear();
+  for(const [id,p] of workerPending){clearTimeout(p.timer);p.signal?.removeEventListener('abort',p.abort!);p.reject(Object.assign(new Error('TTS request cancelled.'),{errorCode:'CANCELLED'}));workerPending.delete(id);}
+}
+function linkedController(parent?:AbortSignal){const controller=new AbortController();const abort=()=>controller.abort();parent?.addEventListener('abort',abort,{once:true});activeProviderControllers.add(controller);return {controller,dispose:()=>{parent?.removeEventListener('abort',abort);activeProviderControllers.delete(controller);}};}
+function localCall(python: string, script: string, request: object, timeoutMs=600000, signal?:AbortSignal): Promise<any> {
+  if (!localWorker || localWorker.killed) {
+    localWorker = spawn(python, [script, '--backend', 'voxcpm2', '--server'], { stdio: ['pipe','pipe','pipe'], windowsHide:true });
+    localWorker.stdout?.on('data', chunk => { workerBuffer += chunk.toString(); let i; while ((i=workerBuffer.indexOf('\n'))>=0) { const line=workerBuffer.slice(0,i); workerBuffer=workerBuffer.slice(i+1);try{const result=JSON.parse(line);const pending=workerPending.get(String(result.id));if(pending){clearTimeout(pending.timer);pending.signal?.removeEventListener('abort',pending.abort!);workerPending.delete(String(result.id));pending.resolve(result);}}catch{} } });
+    localWorker.on('error', e=>{for(const [id,p] of workerPending){clearTimeout(p.timer);p.reject(Object.assign(new Error(e.message),{errorCode:'WORKER_CRASHED'}));workerPending.delete(id);}localWorker=undefined;});
+    localWorker.on('exit', code => { localWorker=undefined;workerBuffer='';for(const [id,p] of workerPending){clearTimeout(p.timer);p.reject(Object.assign(new Error(`VoxCPM2 worker exited (${code}).`),{errorCode:'WORKER_CRASHED'}));workerPending.delete(id);} });
+  }
+  const id=`tts-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+  return new Promise((resolve,reject)=>{if(signal?.aborted)return reject(Object.assign(new Error('TTS request cancelled.'),{errorCode:'CANCELLED'}));const timer=setTimeout(()=>{workerPending.delete(id);cancelLocalTts();reject(Object.assign(new Error('VoxCPM2 timed out.'),{errorCode:'TIMEOUT'}));},timeoutMs);const abort=()=>{cancelLocalTts();};workerPending.set(id,{resolve,reject,timer,signal,abort});signal?.addEventListener('abort',abort,{once:true});try{localWorker!.stdin!.write(JSON.stringify({...request,id})+'\n');}catch(error){workerPending.delete(id);clearTimeout(timer);reject(Object.assign(new Error(String(error)),{errorCode:'WORKER_CRASHED'}));}});
+}
+
+export function createTtsProviders(options: {pythonBinary:string; /** Python that has VoxCPM2 and a GPU build of PyTorch. */ voxPythonBinary?:string; workerPath:string; modelPath?:string; remoteUrl?:string; remoteKey?:string; remoteType?:RemoteVoiceOptions['type']; generation?:RemoteVoiceOptions['generation']; timeoutMs?:number; fetchImpl?:(url:string,init:RequestInit)=>Promise<Response>}): Record<string,TtsProvider> {
+  const timeout=options.timeoutMs ?? 120000;
+  const voxPython=options.voxPythonBinary||options.pythonBinary;
+  return {
+    edge_tts: { id:'edge_tts', async generate(text,out,_profile,signal,request) { const edgeOut=out.replace(/\.wav$/i,'.mp3');return new Promise((resolve,reject)=>{if(signal?.aborted)return reject(Object.assign(new Error('TTS request cancelled.'),{errorCode:'CANCELLED'}));const proc=spawn(options.pythonBinary,[options.workerPath,'--backend','edge_tts',`--text=${text}`,`--voice=${request?.voiceId||'km-KH-PisethNeural'}`,`--lang=${request?.language||'km'}`,`--speed=${Number(request?.speed)||1}`,`--pitch=${Number(request?.pitchSemitones)||0}`,`--out=${edgeOut}`],{windowsHide:true});let log='';const timer=setTimeout(()=>proc.kill(),request?.timeoutMs||timeout);const abort=()=>proc.kill();signal?.addEventListener('abort',abort,{once:true});proc.stderr?.on('data',d=>log=(log+d.toString()).slice(-500));proc.on('error',error=>reject(Object.assign(error,{errorCode:'WORKER_CRASHED'})));proc.on('close',code=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);if(signal?.aborted)return reject(Object.assign(new Error('TTS request cancelled.'),{errorCode:'CANCELLED'}));if(code!==0)return reject(Object.assign(new Error(log.trim()||`Edge TTS worker failed (${code}).`),{errorCode:'REMOTE_UNAVAILABLE'}));resolve({filePath:edgeOut});});});} },
+    voxcpm2_local: { id:'voxcpm2_local', health:async(signal)=>localCall(voxPython,options.workerPath,{op:'health',modelPath:options.modelPath},timeout,signal), async generate(text,out,voiceProfile,signal,request) { const linked=linkedController(signal);try{const r=await localCall(voxPython,options.workerPath,{text,out,voiceProfile,modelPath:options.modelPath,generation:options.generation,targetDurationMs:request?.targetDurationMs,fitMode:request?.fitMode},Math.max(request?.timeoutMs??timeout,LOCAL_VOX_TIMEOUT_MS),linked.controller.signal); if(!r.ok) throw Object.assign(new Error(r.error || 'VoxCPM2 local generation failed.'),{errorCode:r.errorCode});return r;}finally{linked.dispose();} } },
+    voxcpm2_remote: { id:'voxcpm2_remote', async generate(text,out,voiceProfile,signal,request) { if(!options.remoteUrl) throw Object.assign(new Error('Set the remote VoxCPM2 URL in Settings (Voice).'),{errorCode:'REMOTE_UNAVAILABLE'});const linked=linkedController(signal);const controller=linked.controller; const timer=setTimeout(()=>controller.abort(),request?.timeoutMs??timeout); try { fs.writeFileSync(out,await synthesizeRemoteVoice({url:options.remoteUrl,key:options.remoteKey,type:options.remoteType,generation:options.generation,fetchImpl:options.fetchImpl},{text,profile:voiceProfile,targetDurationMs:request?.targetDurationMs,fitMode:request?.fitMode,signal:controller.signal}));return {sampleRate:48000}; } catch(error){if(signal?.aborted)throw Object.assign(new Error('TTS request cancelled.'),{errorCode:'CANCELLED'});if(controller.signal.aborted)throw Object.assign(new Error('Remote TTS timed out.'),{errorCode:'TIMEOUT'});throw error;}finally {clearTimeout(timer);linked.dispose();} } },
+  };
+}
+
+export async function synthesizeTts(req:TtsSynthesizeRequest,cfg:AudioGenWorkerConfig,signal?:AbortSignal):Promise<TtsSynthesizeResult>{
+  const outputDir=cfg.outputDir;fs.mkdirSync(outputDir,{recursive:true});const out=path.join(outputDir,`tts_${Date.now()}_${Math.random().toString(36).slice(2,7)}.wav`);
+  try{const route=req.route||{primaryProvider:req.provider,fallbackOrder:[],timeoutMs:req.timeoutMs||120000,retries:0};if(route.primaryProvider==='voxcpm2_local')route.timeoutMs=Math.max(route.timeoutMs,LOCAL_VOX_TIMEOUT_MS);const routed=await runCapabilityRoute('tts',route,Object.fromEntries(Object.entries(cfg.providers||{}).map(([id,provider])=>[id,async(routeSignal)=>provider.generate(req.text,out,req.voiceProfile,routeSignal,req)])),{signal});return {ok:true,filePath:routed.value?.filePath||out,provider:routed.provider as TtsProviderId,durationSec:routed.value?.durationSec,sampleRate:routed.value?.sampleRate,device:routed.value?.device};}
+  catch(error){return {ok:false,provider:req.provider,error:error instanceof Error?error.message:String(error),errorCode:errorCode((error as any)?.errorCode)};}
+}
 
 export interface AudioGenWorkerConfig {
   outputDir: string;
@@ -19,6 +81,9 @@ export interface AudioGenWorkerConfig {
   musicApiUrl?: string;
   musicApiKey?: string;
   onSubtitleProgress?: (progress: SubtitleTtsProgress) => void;
+  providers?: Record<string,TtsProvider>;
+  defaultProvider?: string;
+  ttsRoute?: import('../src/types/aiRouter').CapabilityRoute;
 }
 
 /** A quiet faded tone as a mono 16-bit wav. It marks where music or an effect will go; it is not generated audio. */
@@ -48,6 +113,14 @@ export async function generateAudioAsset(req: AudioGenRequest, cfg: AudioGenWork
     if (!req.text.trim()) return fail('Type the words to speak.');
     const outPath = path.join(cfg.outputDir, `tts_${stamp}.mp3`);
     const timingsPath = path.join(cfg.outputDir, `tts_${stamp}.timings.json`);
+    const providerId = req.provider ?? cfg.defaultProvider;
+    const provider = providerId && cfg.providers?.[providerId];
+    if (provider) {
+      // VoxCPM2 writes wav
+      const voicePath = outPath.replace(/mp3$/, 'wav');
+      try { const route=cfg.ttsRoute?{...cfg.ttsRoute,primaryProvider:providerId}: {primaryProvider:providerId,fallbackOrder:[],timeoutMs:120000,retries:0};if(route.primaryProvider==='voxcpm2_local')route.timeoutMs=Math.max(route.timeoutMs,LOCAL_VOX_TIMEOUT_MS);const routed=await runCapabilityRoute('tts',route,Object.fromEntries(Object.entries(cfg.providers||{}).map(([id,implementation])=>[id,async(signal)=>implementation.generate(req.text,voicePath,req.voiceProfile,signal,req)])));const result=routed.value;return {ok:true,filePath:result.filePath||voicePath,durationSec:result?.durationSec,role,suggestedName}; }
+      catch (err) { return fail(err instanceof Error ? err.message : String(err)); }
+    }
     const error = await new Promise<string>((resolve) => {
       // `=` keeps text that starts with a dash from being read as an option
       const proc = spawn(cfg.pythonBinary, [
@@ -103,12 +176,26 @@ export async function generateAudioAsset(req: AudioGenRequest, cfg: AudioGenWork
 /** Batch-generates neural TTS audio files for a list of timeline subtitle clips in one worker invocation. */
 export async function generateSubtitlesAudioBatch(
   req: SubtitleTtsBatchRequest,
-  cfg: AudioGenWorkerConfig
+  cfg: AudioGenWorkerConfig,
+  signal?:AbortSignal
 ): Promise<SubtitleTtsBatchResult> {
   if (!req.items.length) return { ok: false, items: [], error: 'No subtitles selected.' };
   const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const batchDir = path.join(cfg.outputDir, `sub_tts_${stamp}`);
   fs.mkdirSync(batchDir, { recursive: true });
+
+  if (req.items.some(item => (item.provider ?? cfg.defaultProvider)?.startsWith('voxcpm2'))) {
+    const items: SubtitleTtsBatchResult['items'] = [];
+    for (let index=0; index<req.items.length; index++) {
+      if(signal?.aborted)return {ok:items.some(i=>i.ok),items,error:'Cancelled.'};
+      const item=req.items[index]; const id=item.provider ?? cfg.defaultProvider ?? '';
+      const provider=cfg.providers?.[id]; const out=path.join(batchDir,`sub_${String(index+1).padStart(4,'0')}.wav`);
+      try { const route=req.route?{...req.route,primaryProvider:id}: {primaryProvider:id,fallbackOrder:[],timeoutMs:120000,retries:0};if(route.primaryProvider==='voxcpm2_local')route.timeoutMs=Math.max(route.timeoutMs,LOCAL_VOX_TIMEOUT_MS);const routed=await runCapabilityRoute('tts',route,Object.fromEntries(Object.entries(cfg.providers||{}).map(([providerId,implementation])=>[providerId,async(routeSignal)=>implementation.generate(item.text,out,item.voiceProfile,routeSignal,item)])),{signal});const result=routed.value;items.push({clipId:item.clipId,ok:true,filePath:result.filePath||out,durationSec:result?.durationSec}); }
+      catch(error) { items.push({clipId:item.clipId,ok:false,error:error instanceof Error?error.message:String(error)}); }
+      cfg.onSubtitleProgress?.({completed:index+1,total:req.items.length,clipId:item.clipId});
+    }
+    return {ok:items.some(i=>i.ok),items,error:items.some(i=>i.ok)?undefined:items[0]?.error};
+  }
 
   const manifestPath = path.join(batchDir, 'manifest.json');
   const resultPath = path.join(batchDir, 'result.json');
@@ -120,6 +207,8 @@ export async function generateSubtitlesAudioBatch(
       lang: item.language,
       speed: Number(item.speed) || 1,
       pitch: Number(item.pitchSemitones) || 0,
+      provider: item.provider ?? cfg.defaultProvider,
+      voiceProfile: item.voiceProfile,
       out: path.join(batchDir, `sub_${String(idx + 1).padStart(4, '0')}.mp3`),
     })),
   };
@@ -132,6 +221,7 @@ export async function generateSubtitlesAudioBatch(
       `--result-out=${resultPath}`,
     ]);
     let log = '';
+    const cancel=()=>proc.kill('SIGTERM');if(signal?.aborted){cancel();resolve({code:null,log:'Cancelled.'});return;}signal?.addEventListener('abort',cancel,{once:true});
     proc.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       for (const match of text.matchAll(/PROGRESS (\d+) (\d+) (\S+)/g)) {
@@ -143,8 +233,8 @@ export async function generateSubtitlesAudioBatch(
       }
       log = (log + text.replace(/PROGRESS \d+ \d+ \S+\s*/g, '')).slice(-800);
     });
-    proc.on('error', () => resolve({ code: null, log: `Python was not found. ${cfg.setupHint ?? ''}` }));
-    proc.on('close', (code) => resolve({ code, log }));
+    proc.on('error', () => {signal?.removeEventListener('abort',cancel);resolve({ code: null, log: `Python was not found. ${cfg.setupHint ?? ''}` });});
+    proc.on('close', (code) => {signal?.removeEventListener('abort',cancel);resolve({ code, log });});
   });
 
   fs.rmSync(manifestPath, { force: true });

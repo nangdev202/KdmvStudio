@@ -6,6 +6,7 @@ import type {
   TranslatorSettings,
   TranslatorVideoMeta,
 } from '../types/translator';
+import { currentGeminiModel, DEFAULT_GEMINI_MODEL } from '../utils/aiCost';
 
 export type TranslatorTab = 'transcribe' | 'translate' | 'dub';
 export type StatusFilter = 'all' | 'ok' | 'overflow' | 'error';
@@ -60,8 +61,7 @@ interface TranslatorStore {
 const DEFAULT_SETTINGS: TranslatorSettings = {
   sourceLanguage: 'auto',
   asrModel: 'small',
-  geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: DEFAULT_GEMINI_MODEL,
   batchSize: 25,
   ttsProvider: 'edge_tts',
   khmerVoice: 'km-KH-PisethNeural',
@@ -199,7 +199,7 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
     try {
       const saved = await window.kdmv.translatorLoadConfig();
       set((s) => ({
-        settings: { ...s.settings, ...saved },
+        settings: { ...s.settings, ...saved, geminiModel: currentGeminiModel(saved.geminiModel) },
         configLoaded: true,
       }));
     } catch {

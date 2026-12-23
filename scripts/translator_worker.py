@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-KHMER_FONT_FAMILY = "Noto Sans Khmer"
+KHMER_FONT_FAMILY = "Kantumruy Pro"
 MAX_FIT_SPEED = 1.30
 GEMINI_REST_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -487,7 +487,7 @@ def call_gemini_api(
         from google import genai  # type: ignore
         from google.genai import types  # type: ignore
 
-        client = genai.Client(api_key=key)
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=int(timeout * 1000)))
         response = client.models.generate_content(
             model=model,
             contents=user_content,
@@ -526,7 +526,8 @@ def call_gemini_api(
             detail = err_json.get("error", {}).get("message", "")
         except Exception:
             detail = str(exc)
-        if exc.code in (400, 401, 403):
+        # A wrong model name never starts working, so it is not retried either.
+        if exc.code in (400, 401, 403, 404):
             raise PermissionError(f"Gemini API auth/request error (HTTP {exc.code}): {detail}") from exc
         if exc.code == 429:
             raise RuntimeError(f"Gemini API rate limit exceeded (HTTP 429): {detail}") from exc
@@ -600,8 +601,28 @@ def translate_batch_with_retry(
 
 def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
     segments = list(payload.get("segments") or [])
-    api_key = str(payload.get("apiKey") or "").strip()
-    model = str(payload.get("model") or "gemini-2.5-flash")
+    term_locks: list[tuple[str, str]] = []
+    for lock_index, term in enumerate(sorted(payload.get("glossary") or [], key=lambda x: len(str(x.get("source") or "")), reverse=True)):
+        source_term = str(term.get("source") or "").strip()
+        target_term = str(term.get("translation") or "").strip()
+        if not source_term or not target_term:
+            continue
+        token = f"ZXQLOCK{lock_index}QXZ"
+        pattern = re.compile(re.escape(source_term), re.IGNORECASE)
+        changed = False
+        for segment in segments:
+            original = str(segment.get("originalText") or "")
+            replaced, count = pattern.subn(token, original)
+            if count:
+                segment["originalText"] = replaced
+                changed = True
+        if changed:
+            term_locks.append((token, target_term))
+    api_key = str(os.environ.get("KDMV_GEMINI_API_KEY") or "").strip()
+    model = str(payload.get("model") or "gemini-3.5-flash-lite")
+    timeout_sec = float(payload.get("timeoutSec") or 60)
+    retries = payload.get("maxRetries")
+    attempts = 1 + max(0, int(2 if retries is None else retries))
     batch_size = max(1, min(50, int(payload.get("batchSize") or 15)))
     prompt_path = Path(
         payload.get("promptPath") or (Path(__file__).resolve().parent.parent / "prompts" / "translate.txt")
@@ -613,6 +634,9 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("No segments to translate. Transcribe or import SRT first.")
 
     system_prompt = load_translate_prompt(prompt_path)
+    style_note = str(payload.get("styleNote") or "").strip()
+    if style_note:
+        system_prompt = f"{system_prompt}\n\n{style_note}"
     emit_log(
         "INFO",
         f"Loaded prompt '{prompt_path.name}'. Translating {len(segments)} segment(s) with {model} (batch={batch_size})…",
@@ -630,12 +654,28 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
         end_idx = batch[-1]["index"]
         emit_log("INFO", f"Sending batch {batch_num}/{len(batches)} (#{start_idx}–#{end_idx}) to Gemini…")
         try:
-            mapped = translate_batch_with_retry(batch, api_key, model, system_prompt)
+            mapped = translate_batch_with_retry(
+                batch, api_key, model, system_prompt, max_retries=attempts,
+                call_fn=lambda k, m, s, u: call_gemini_api(k, m, s, u, timeout=timeout_sec),
+            )
             return batch_num, batch, mapped, None
         except Exception as err:
             return batch_num, batch, {}, err
 
     emit_progress(5, f"Translating {len(segments)} segments across {len(batches)} batch(es) ({max_workers}× parallel)…")
+    last_batch_error: Optional[Exception] = None
+    # A reply can take a minute; keep saying so, or the progress bar looks frozen.
+    started = time.monotonic()
+    finished = threading.Event()
+
+    def _heartbeat() -> None:
+        while not finished.wait(5.0):
+            emit_progress(
+                max(5, min(99, int((completed_batches / len(batches)) * 100))),
+                f"Waiting for Gemini… {translated_total}/{len(segments)} segments, {int(time.monotonic() - started)}s",
+            )
+
+    threading.Thread(target=_heartbeat, daemon=True).start()
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_run_batch, idx, b) for idx, b in enumerate(batches, start=1)]
         for fut in as_completed(futures):
@@ -643,13 +683,18 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
             completed_batches += 1
             if batch_err is not None:
                 if isinstance(batch_err, PermissionError):
+                    # Every other batch would be refused the same way.
+                    finished.set()
+                    for other in futures:
+                        other.cancel()
                     raise batch_err
+                last_batch_error = batch_err
                 failed_total += len(batch)
                 emit_log("ERROR", f"Batch {batch_num}/{len(batches)} failed after retries: {batch_err}")
                 continue
 
             updates = [
-                {"index": int(seg["index"]), "khmerText": mapped[int(seg["index"])]}
+                {"index": int(seg["index"]), "khmerText": restore_term_locks(mapped[int(seg["index"])], term_locks)}
                 for seg in batch
                 if int(seg["index"]) in mapped
             ]
@@ -669,8 +714,10 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
                 f"Translated {translated_total}/{len(segments)} segments…",
             )
 
+    finished.set()
+
     if translated_total == 0 and failed_total > 0:
-        raise RuntimeError("All translation batches failed. Check the activity logs for details.")
+        raise RuntimeError(f"All translation batches failed. {last_batch_error or 'Check the activity logs for details.'}")
 
     emit_progress(100, f"Translation complete ({translated_total}/{len(segments)} segments)")
     emit_log(
@@ -678,6 +725,13 @@ def action_translate(payload: dict[str, Any]) -> dict[str, Any]:
         f"Khmer translation finished: {translated_total} translated, {failed_total} failed.",
     )
     return {"translatedCount": translated_total, "failedCount": failed_total}
+
+
+def restore_term_locks(text: str, locks: list[tuple[str, str]]) -> str:
+    for token, translation in locks:
+        loose = r"\s*".join(re.escape(c) for c in token)
+        text = re.sub(loose, lambda _m: translation, text, flags=re.IGNORECASE)
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -705,8 +759,8 @@ def _format_edge_rate(speed: float) -> str:
 _VOXCPM_CACHE: dict[tuple[str, str], Any] = {}
 
 
-def _get_voxcpm_model(model_path: str, device: str) -> Any:
-    key = (model_path, device)
+def _get_voxcpm_model(model_path: str, device: str, denoise: bool = False) -> Any:
+    key = (model_path, f"{device}:{denoise}")
     if key in _VOXCPM_CACHE:
         return _VOXCPM_CACHE[key]
     try:
@@ -719,14 +773,14 @@ def _get_voxcpm_model(model_path: str, device: str) -> Any:
         ) from exc
 
     emit_log("INFO", f"Loading local VoxCPM2 model '{model_path}' (device={device})…")
-    kwargs: dict[str, Any] = {"load_denoiser": False}
+    kwargs: dict[str, Any] = {"load_denoiser": denoise}
     if device and device != "auto":
         kwargs["device"] = device
     try:
         model = VoxCPM.from_pretrained(model_path, **kwargs)
     except TypeError:
         # Older/newer voxcpm builds may not accept device kwarg directly
-        model = VoxCPM.from_pretrained(model_path, load_denoiser=False)
+        model = VoxCPM.from_pretrained(model_path, load_denoiser=denoise)
     _VOXCPM_CACHE[key] = model
     emit_log("SUCCESS", f"VoxCPM2 model loaded ({model_path}).")
     return model
@@ -811,13 +865,17 @@ def synthesize_khmer_tts(
         style_prompt = str(opts.get("stylePrompt") or "").strip()
         steps = max(4, min(30, int(opts.get("steps") or 10)))
 
-        model = _get_voxcpm_model(model_path, device)
+        denoise = bool(opts.get("denoise"))
+        model = _get_voxcpm_model(model_path, device, denoise)
         prompt_text = f"({style_prompt}) {clean}" if style_prompt else clean
 
         gen_kwargs: dict[str, Any] = {
             "text": prompt_text,
-            "cfg_value": 2.0,
+            "cfg_value": float(opts.get("cfg") or 2.0),
             "inference_timesteps": steps,
+            "normalize": bool(opts.get("normalize")),
+            "denoise": denoise,
+            "retry_badcase": opts.get("retry") is not False,
         }
         if ref_wav:
             ref_path = Path(ref_wav)
@@ -941,6 +999,10 @@ def _extract_voxcpm_opts(payload: dict[str, Any]) -> dict[str, Any]:
         "refWav": payload.get("voxcpmRefWav") or "",
         "stylePrompt": payload.get("voxcpmStylePrompt") or "",
         "steps": payload.get("voxcpmSteps") or 10,
+        "cfg": payload.get("voxcpmCfg") or 2.0,
+        "normalize": bool(payload.get("voxcpmNormalize")),
+        "denoise": bool(payload.get("voxcpmDenoise")),
+        "retry": payload.get("voxcpmRetry") is not False,
     }
 
 

@@ -1,10 +1,13 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, protocol, net, safeStorage } = require('electron');
+// before anything logs, so no API key reaches the console
+require('./redact.cjs').installLogRedaction();
+const { createAiService } = require('./aiService.cjs');
 const { pathToFileURL } = require('url');
 const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
-const { exportTimeline, unsupported } = require('./ffmpegExport.cjs');
-const { generateAudioAsset, generateSubtitlesAudioBatch } = require('./audioGenerate.ts');
+const { exportTimeline, unsupported, measureLoudness } = require('./ffmpegExport.cjs');
+const { createTtsProviders, generateAudioAsset, generateSubtitlesAudioBatch, synthesizeTts, cancelLocalTts, resolveTtsWorkerPath } = require('./audioGenerate.ts');
 const { translateSubtitlesBatch } = require('./translateSubtitles.ts');
 const { transcribeKhmerKeepMix } = require('./khmerTranscribe.ts');
 const mediaIo = require('./mediaIo.cjs');
@@ -22,6 +25,28 @@ app.setAppUserModelId('com.kdmv.kdmvstudio');
 // Keep using the data folder from before the rename, so projects and settings are not lost
 const oldUserData = path.join(app.getPath('appData'), 'kdmv-cut');
 if (fs.existsSync(oldUserData)) app.setPath('userData', oldUserData);
+
+const ai = createAiService({ userDataDir: app.getPath('userData'), safeStorage, tools });
+ai.migrateLegacyKeys();
+ai.register(ipcMain);
+ipcMain.handle('secrets:setProviderKey', (_event, { providerId, apiKey }) => {
+  const result=ai.setKey(providerId,apiKey);
+  if(!result.persisted)throw new Error('Secure key storage is unavailable. On Linux/headless systems, configure a supported OS keyring before saving provider keys.');
+  return {ok:true,configured:true,maskedHint:ai.state().keys[providerId]?.hint};
+});
+ipcMain.handle('secrets:clearProviderKey', (_event, providerId) => { ai.deleteKey(providerId); return {ok:true,configured:false}; });
+ipcMain.handle('secrets:getProviderStatus', () => ai.state().keys);
+ipcMain.handle('ai:testProvider', async (_event, { providerId, model }) => {
+  if(providerId==='voxcpm2_local'){const result=await ttsHealth();return {ok:Boolean(result.ok),message:result.ok?`Local model ready on ${result.device}.`:result.error??'Local model is unavailable.'};}
+  return ai.test(providerId,model);
+});
+/** The VoxCPM2 Python path from the Translate page; the default Python may only have a CPU build of PyTorch. */
+const voxPython = () => {
+  const chosen = String(translatorStudio.loadConfig(app.getPath('userData')).voxcpmPythonPath || '').trim();
+  return chosen && fs.existsSync(chosen) ? chosen : tools.pythonBinary();
+};
+const ttsProviders = () =>
+  createTtsProviders({ pythonBinary: tools.pythonBinary(), voxPythonBinary: voxPython(),workerPath: resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER, tools.script('tts_worker.py')), ...ai.ttsOptions() });
 
 ipcMain.handle('cutout:save', (_e, data) => {
   const folder = path.join(app.getPath('userData'), 'cutouts');
@@ -55,40 +80,81 @@ ipcMain.handle('project:open-path', (_e, filePath) => {
 });
 mediaIo.registerScheme();
 ipcMain.handle('media:pick', (event) => mediaIo.pick(BrowserWindow.fromWebContents(event.sender)));
+ipcMain.handle('media:find-matches', (event, missing) => mediaIo.findMatches(BrowserWindow.fromWebContents(event.sender), missing));
 ipcMain.handle('audio:generate', async (_e, req) =>
   generateAudioAsset(req, {
     outputDir: path.join(app.getPath('userData'), 'generated-audio'),
     pythonBinary: tools.pythonBinary(),
-    ttsScriptPath: tools.script('tts_worker.py'),
+    ttsScriptPath: resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER, tools.script('tts_worker.py')),
     setupHint: tools.SETUP,
+    providers: ttsProviders(),
+    ttsRoute: ai.getSettings().routes.tts,
     musicApiUrl: process.env.MUSIC_API_URL,
     musicApiKey: process.env.MUSIC_API_KEY,
   })
 );
-ipcMain.handle('audio:generate-from-subtitles', async (event, req) =>
-  generateSubtitlesAudioBatch(req, {
-    outputDir: path.join(app.getPath('userData'), 'generated-audio'),
+const subtitleAudioJobs=new Map();
+ipcMain.handle('audio:generate-from-subtitles', async (event, req) => {
+  const id=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();subtitleAudioJobs.set(id,controller);
+  try{return await generateSubtitlesAudioBatch({...req,route:ai.getSettings().routes.tts}, {
+    outputDir: path.join(app.getPath('userData'), 'generated-audio','projects',require('crypto').createHash('sha256').update(String(req.projectCacheId||'default')).digest('hex').slice(0,24)),
     pythonBinary: tools.pythonBinary(),
-    ttsScriptPath: tools.script('tts_worker.py'),
+    ttsScriptPath: resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER, tools.script('tts_worker.py')),
     setupHint: tools.SETUP,
+    providers: ttsProviders(),
     onSubtitleProgress: (p) => {
-      if (!event.sender.isDestroyed()) event.sender.send('audio:subtitle-tts-progress', p);
+      if (!event.sender.isDestroyed()) event.sender.send('audio:subtitle-tts-progress', {...p,requestId:id});
     },
-  })
-);
-ipcMain.handle('captions:translate', async (_e, req) => translateSubtitlesBatch(req));
-ipcMain.handle('captions:transcribe-khmer', async (event, req) =>
-  transcribeKhmerKeepMix(req, {
+  },controller.signal);}finally{subtitleAudioJobs.delete(id);}
+});
+ipcMain.handle('audio:cancel-subtitles',(_event,requestId)=>{subtitleAudioJobs.get(String(requestId))?.abort();return {ok:true};});
+ipcMain.handle('audio:tts-health', async () => {
+  const device = await getDeviceProfile(true);
+  const providers = ttsProviders();
+  const local = await providers.voxcpm2_local.health();
+  return { ...local, deviceProfile: device, remoteConfigured: Boolean(ai.ttsOptions().remoteUrl) };
+});
+ipcMain.handle('audio:tts-cancel', () => { cancelLocalTts(); return {ok:true}; });
+const ttsRequests=new Map();
+async function ttsHealth(){
+  const deviceProfile=await getDeviceProfile(true);const providers=ttsProviders();
+  const local=await providers.voxcpm2_local.health();
+  return {...local,deviceProfile,remoteConfigured:Boolean(ai.ttsOptions().remoteUrl)};
+}
+ipcMain.handle('tts:health', ttsHealth);
+require('./diagnostics.cjs').registerDiagnostics({ app, ipcMain, dialog, BrowserWindow, ttsHealth, deviceProfile: () => getDeviceProfile() });
+ipcMain.handle('tts:synthesize', async(event,req)=>{
+  const requestId=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();ttsRequests.set(requestId,controller);
+  const timeoutMs=Math.max(5000,Math.min(600000,Number(req.timeoutMs)||ai.ttsOptions().timeoutMs||120000));let timedOut=false;
+  const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs);
+  try{const settings=ai.getSettings();const route=req.route||{...settings.routes.tts,primaryProvider:req.provider||settings.routes.tts.primaryProvider,fallbackOrder:settings.routes.tts.fallbackOrder};const cfg={outputDir:path.join(app.getPath('userData'),'generated-audio'),pythonBinary:tools.pythonBinary(),ttsScriptPath:resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER,tools.script('tts_worker.py')),setupHint:tools.SETUP,providers:ttsProviders()};const result=await synthesizeTts({...req,route},cfg,controller.signal);return timedOut?{...result,ok:false,error:'TTS synthesis timed out.',errorCode:'TIMEOUT'}:result;}
+  finally{clearTimeout(timer);ttsRequests.delete(requestId);}
+});
+ipcMain.handle('tts:cancel', (_event,requestId)=>{if(requestId&&ttsRequests.has(String(requestId)))ttsRequests.get(String(requestId)).abort();else cancelLocalTts();return {ok:true};});
+ipcMain.handle('audio:pick-voice-reference', async (event) => {
+  const result = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {properties:['openFile'],filters:[{name:'Audio',extensions:['wav','mp3','m4a','flac','ogg']}]});
+  return result.canceled ? null : result.filePaths[0];
+});
+const captionJobs=new Map();
+ipcMain.handle('captions:translate', async (_event, req) => {
+  const id=String(req.requestId||`translate-${Date.now()}`);const controller=new AbortController();captionJobs.set(id,controller);
+  try{const [request,fetchImpl]=ai.translateArgs({...req,signal:controller.signal});return await translateSubtitlesBatch(request,fetchImpl);}finally{captionJobs.delete(id);}
+});
+ipcMain.handle('captions:transcribe-khmer', async (event, req) => {
+  const id=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();captionJobs.set(id,controller);
+  try{return await transcribeKhmerKeepMix(req, {
     pythonBinary: tools.pythonBinary(),
     ffmpegBinary: tools.ffmpegBinary(),
     setupHint: tools.SETUP,
     workerScriptPath: tools.script('khmer_transcribe_worker.py'),
     tempRootDir: path.join(app.getPath('temp'), 'kdmv-caption-jobs'),
+    signal:controller.signal,
     onProgress: (stage, percent) => {
-      if (!event.sender.isDestroyed()) event.sender.send('captions:transcribe-progress', { stage, percent });
+      if (!event.sender.isDestroyed()) event.sender.send('captions:transcribe-progress', { requestId:id,stage, percent });
     },
-  })
-);
+  });}finally{captionJobs.delete(id);}
+});
+ipcMain.handle('captions:cancel',(_event,requestId)=>{captionJobs.get(String(requestId))?.abort();return {ok:true};});
 
 ipcMain.handle('translator:pick-video', (event) => translatorStudio.pickVideo(BrowserWindow.fromWebContents(event.sender)));
 ipcMain.handle('translator:pick-audio', (event) => translatorStudio.pickAudioFile(BrowserWindow.fromWebContents(event.sender)));
@@ -103,7 +169,7 @@ ipcMain.handle('translator:load-config', () => translatorStudio.loadConfig(app.g
 ipcMain.handle('translator:save-config', (_e, patch) => translatorStudio.saveConfig(app.getPath('userData'), patch));
 ipcMain.handle('translator:open-prompt', () => translatorStudio.openPromptFile());
 ipcMain.handle('translator:run', (event, { action, payload }) =>
-  translatorStudio.runAction(event.sender, app.getPath('userData'), action, payload)
+  translatorStudio.runAction(event.sender, app.getPath('userData'), action, payload, ai)
 );
 ipcMain.handle('translator:cancel', (event) => translatorStudio.cancelJob(event.sender.id));
 
@@ -144,6 +210,7 @@ ipcMain.handle('export:open-folder', (_e, filePath) => {
   shell.showItemInFolder(filePath);
   return { ok: true };
 });
+require('./renderQueue.cjs').registerExportTools({ app, ipcMain, dialog, BrowserWindow, exportTimeline, measureLoudness });
 const projectIo = require('./projectIo.cjs');
 const captionsIo = require('./captionsIo.cjs');
 ipcMain.handle('captions:export', (_e, payload) => captionsIo.save(BrowserWindow.fromWebContents(_e.sender), payload));
@@ -151,23 +218,34 @@ ipcMain.handle('project:save', (_e, { project, filePath }) => projectIo.save(Bro
 ipcMain.handle('project:save-as', (_e, { project }) => projectIo.save(BrowserWindow.fromWebContents(_e.sender), project));
 ipcMain.handle('project:open', (_e) => projectIo.open(BrowserWindow.fromWebContents(_e.sender)));
 ipcMain.handle('project:relink-pick', (_e) => projectIo.relink(BrowserWindow.fromWebContents(_e.sender)));
-
-const { ensureProxy, abortAll } = require('./proxyManager.cjs');
-ipcMain.handle('proxy:ensure', async (event, { clipId, sourcePath }) =>
-  ensureProxy(clipId, sourcePath, (p) => event.sender.send('proxy:progress', p), path.join(app.getPath('userData'), 'proxies'))
-);
-ipcMain.handle('proxy:clear-cache', async () => {
-  const dir = path.join(app.getPath('userData'), 'proxies');
-  let freedBytes = 0;
-  try {
-    for (const f of fs.readdirSync(dir)) {
-      const p = path.join(dir, f);
-      freedBytes += fs.statSync(p).size;
-      fs.unlinkSync(p);
-    }
-  } catch {}
-  return { freedBytes };
+ipcMain.handle('project:recovery-save', (_e, snapshot) => projectIo.writeRecovery(app.getPath('userData'), snapshot));
+ipcMain.handle('project:recovery-list', () => projectIo.listRecovery(app.getPath('userData')));
+require('./audioCleanup.cjs').registerAudioCleanup({ app, ipcMain });
+let uncleanExit = false;
+app.whenReady().then(() => { uncleanExit = projectIo.beginSession(app.getPath('userData')); });
+app.on('will-quit', () => projectIo.endSession(app.getPath('userData')));
+ipcMain.handle('project:recovery-status', () => {
+  // only once: reloading the window is not another crash
+  const status = { uncleanExit, snapshots: projectIo.listRecovery(app.getPath('userData')) };
+  uncleanExit = false;
+  return status;
 });
+ipcMain.handle('proxy:relink', (_e, { oldPath, newPath, fileSize, mtimeMs }) =>
+  require('./proxyManager.cjs').relinkProxy(oldPath, newPath, { fileSize, mtimeMs }, path.join(app.getPath('userData'), 'proxies')));
+ipcMain.handle('project:recovery-clear', () => { projectIo.clearRecovery(app.getPath('userData')); return {ok:true}; });
+ipcMain.handle('project:collect', (event, project) => projectIo.collect(BrowserWindow.fromWebContents(event.sender), project));
+
+const { ensureProxy, abortAll, clearCache } = require('./proxyManager.cjs');
+const proxyDir = () => path.join(app.getPath('userData'), 'proxies');
+ipcMain.handle('proxy:ensure', async (event, { clipId, sourcePath }) =>
+  ensureProxy(clipId, sourcePath, (p) => event.sender.send('proxy:progress', p), proxyDir())
+);
+ipcMain.handle('proxy:invalidate-source', (_event, sourcePath) => { require('./proxyManager.cjs').invalidateSource(sourcePath); return {ok:true}; });
+ipcMain.handle('proxy:clear-cache', async () => clearCache(proxyDir()));
+const mediaCache=require('./mediaCache.cjs');
+const projectAudioDir=id=>path.join(app.getPath('userData'),'generated-audio','projects',require('crypto').createHash('sha256').update(String(id||'default')).digest('hex').slice(0,24));
+ipcMain.handle('media-cache:inspect', (_event, {clips,projectCacheId}) => mediaCache.inspect(clips,{proxyDir:proxyDir(),audioDir:projectAudioDir(projectCacheId)}));
+ipcMain.handle('media-cache:prune', (_event, {paths,projectCacheId}) => mediaCache.prune(paths,{proxyDir:proxyDir(),audioDir:projectAudioDir(projectCacheId)}));
 
 // The installed app has no Vite server, so answer its address with the built files.
 // Keeping the same address as development keeps the saved projects list and settings.
