@@ -1,0 +1,2 @@
+import { useState, type ReactNode } from 'react'; import { ChevronDown } from 'lucide-react';
+export function PanelSection({title,children,defaultOpen=true}:{title:string;children:ReactNode;defaultOpen?:boolean}){const [open,setOpen]=useState(defaultOpen);return <section className="ui-section"><button className="ui-section-head" onClick={()=>setOpen(!open)}><span>{title}</span><ChevronDown size={14} className={open?'':'rotate-[-90deg]'}/></button>{open&&<div className="ui-section-body">{children}</div>}</section>}

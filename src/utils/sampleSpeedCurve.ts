@@ -1,0 +1,2 @@
+import type { SpeedPoint } from '../types/timeline';
+export function sampleSpeedCurve(points:SpeedPoint[],tNormalized:number){const p=[...points].sort((a,b)=>a.x-b.x);const t=Math.max(0,Math.min(1,tNormalized));const next=p.findIndex(x=>x.x>=t);if(next<=0)return p[0]?.y??1;if(next<0)return p[p.length-1]?.y??1;const a=p[next-1],b=p[next],ratio=(t-a.x)/Math.max(.0001,b.x-a.x);return a.y+(b.y-a.y)*ratio}

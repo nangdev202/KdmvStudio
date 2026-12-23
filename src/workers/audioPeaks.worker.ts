@@ -1,0 +1,2 @@
+type PeaksRequest={id:string;buffer:ArrayBuffer;bins:number};
+self.onmessage=async(e:MessageEvent<PeaksRequest>)=>{const {id,buffer,bins}=e.data;const ctx=new AudioContext();const audio=await ctx.decodeAudioData(buffer);const channel=audio.getChannelData(0),step=Math.max(1,Math.floor(channel.length/bins)),peaks=Array.from({length:bins},(_,i)=>{let peak=0;for(let j=i*step;j<Math.min(channel.length,(i+1)*step);j++)peak=Math.max(peak,Math.abs(channel[j]));return peak});self.postMessage({id,peaks,duration:audio.duration});await ctx.close()};

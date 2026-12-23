@@ -1,0 +1,2 @@
+import type { Config } from 'tailwindcss';
+export default { content:['./index.html','./src/**/*.{ts,tsx}'], theme:{extend:{colors:{'bg-app':'#0F0F12','bg-panel':'#18181C','bg-surface':'#222228','border-subtle':'#2C2C35',accent:'#00C4CC','text-main':'#F4F4F6','text-muted':'#8E8E98'},fontFamily:{sans:['Inter','Kantumruy Pro','sans-serif'],mono:['ui-monospace','SFMono-Regular','Menlo','monospace']}}},plugins:[] } satisfies Config;

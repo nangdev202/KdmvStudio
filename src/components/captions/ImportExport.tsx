@@ -1,0 +1,49 @@
+import { useRef } from 'react';
+import { Button } from '../ui/Button';
+import { useTimelineStore } from '../../store/useTimelineStore';
+import { decodeSrt, generateSrtSubtitles, parseSrt } from '../../utils/srtSubtitles';
+import { generateAssSubtitles } from '../../utils/assSubtitles';
+import { hasKhmer, isCaption, splitCaption } from '../../utils/captionEdit';
+import { applyPreset } from '../../utils/captionPresets';
+import type { CaptionLayout, CaptionPreset } from '../../types/timeline';
+import type { TimelineClipState } from '../../types/editor';
+
+export function ImportExport({ layout, preset, onStatus }: { layout: CaptionLayout; preset: CaptionPreset; onStatus: (text: string) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const hasText = useTimelineStore(s => s.clips.some(c => c.type === 'text'));
+
+  const load = async (file: File) => {
+    let content: string;
+    try { content = decodeSrt(await file.arrayBuffer()); } catch { return onStatus('That file is not UTF-8. Save it as UTF-8 and import it again.'); }
+    const made = parseSrt(content).map(cue => {
+      const duration = cue.end - cue.start;
+      const clip: TimelineClipState = {
+        id: crypto.randomUUID(), trackId: 'text-1', type: 'text', src: '', name: cue.text, secondaryText: cue.secondaryText,
+        startTime: cue.start, duration, inPoint: 0, outPoint: duration, color: '#B85D19', captionLanguage: hasKhmer(cue.text) ? 'km' : 'en',
+        transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+      };
+      return applyPreset(clip, preset);
+    });
+    if (!made.length) return onStatus('No subtitles were found in that file.');
+    const from = Math.min(...made.map(c => c.startTime));
+    const to = Math.max(...made.map(c => c.startTime + c.duration));
+    const replaced = useTimelineStore.getState().clips.filter(c => isCaption(c) && c.startTime >= from - 0.001 && c.startTime < to).length;
+    useTimelineStore.getState().addCaptions(made, from, to);
+    const long = made.filter(c => splitCaption(c, layout).length > 1).length;
+    onStatus(`Imported ${made.length} captions${replaced ? `, replacing ${replaced}` : ''}.${long ? ` ${long} are longer than your line limit; auto-split them in Timing.` : ''}`);
+  };
+
+  const save = async (format: 'srt' | 'ass') => {
+    const text = useTimelineStore.getState().clips.filter(c => c.type === 'text');
+    const content = format === 'srt' ? generateSrtSubtitles(text) : generateAssSubtitles({ clips: text, resolution: { width: 1920, height: 1080 } });
+    if (!window.kdmv) return onStatus('Saving works only in the desktop app.');
+    const result = await window.kdmv.exportCaptions({ content, format });
+    if (result.ok) onStatus(`Saved to ${result.filePath}`);
+  };
+
+  return <div className="modal-actions">
+    <input ref={input} type="file" accept=".srt" hidden onChange={e => { const file = e.target.files?.[0]; e.target.value = ''; if (file) void load(file); }} />
+    <Button onClick={() => input.current?.click()}>Import .srt</Button>
+    {hasText && <><Button onClick={() => void save('srt')}>Save .srt</Button><Button onClick={() => void save('ass')}>Save .ass</Button></>}
+  </div>;
+}

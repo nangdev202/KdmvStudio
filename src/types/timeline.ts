@@ -1,0 +1,9 @@
+import type { TextStyle } from './editor';
+export type SpeedMode='custom'|'curve'; export type SpeedPreset='Montage'|'Hero'|'Bullet'|'Jump Cut'|'Reset';
+export interface SpeedPoint{x:number;y:number}
+export interface SpeedCurveConfig{mode:SpeedMode;speed:number;reversed:boolean;preset:SpeedPreset;points:SpeedPoint[]}
+export type TransformKeyframeProperty='x'|'y'|'scale'|'rotation'|'opacity'; export interface TransformKeyframe{id:string;time:number;value:number;property:TransformKeyframeProperty}
+export function evaluateKeyframes(keyframes:TransformKeyframe[],localTimeSec:number,fallbackValue:number){const p=[...keyframes].sort((a,b)=>a.time-b.time);if(!p.length)return fallbackValue;const a=p.filter(k=>k.time<=localTimeSec).at(-1)??p[0],b=p.find(k=>k.time>=localTimeSec)??a;if(a===b)return a.value;const t=(localTimeSec-a.time)/Math.max(.0001,b.time-a.time);return a.value+(b.value-a.value)*Math.max(0,Math.min(1,t))}
+export interface CaptionLayout{maxCharsPerLine:number;maxLines:1|2}
+export interface TimeRange{start:number;end:number}
+export interface CaptionPreset{name:'Classroom Clean'|'Karaoke Cyan'|'Lower Third';y:number;style:TextStyle}

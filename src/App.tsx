@@ -1,0 +1,17 @@
+import { useEffect } from 'react';
+import { Editor } from './components/Editor';
+import { HomePage } from './pages/HomePage';
+import { SettingsPage } from './pages/SettingsPage';
+import { HelpPage } from './pages/HelpPage';
+import { useEditorStore } from './store/editorStore';
+import { startAutosave } from './store/useProjectStore';
+import { TemplatesPage } from './pages/TemplatesPage';
+
+const pages = { templates: TemplatesPage, home: HomePage, editor: Editor, settings: SettingsPage, help: HelpPage };
+
+export function App() {
+  const page = useEditorStore(s => s.page);
+  useEffect(() => startAutosave(), []);
+  const Current = pages[page];
+  return <Current />;
+}

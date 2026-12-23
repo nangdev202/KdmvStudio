@@ -1,0 +1,2 @@
+import type { ReactNode } from 'react';
+export function Tabs<T extends string>({items,value,onChange,variant='icon'}:{items:{id:T;label:string;icon?:ReactNode}[];value:T;onChange:(id:T)=>void;variant?:'icon'|'underline'}){return <div className={`ui-tabs ui-tabs-${variant}`}>{items.map(item=><button key={item.id} className={value===item.id?'active':''} onClick={()=>onChange(item.id)}>{item.icon}{item.label}</button>)}</div>}
