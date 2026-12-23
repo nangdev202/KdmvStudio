@@ -7,6 +7,7 @@ import type {
   TranslatorVideoMeta,
 } from '../types/translator';
 import { currentGeminiModel, DEFAULT_GEMINI_MODEL } from '../utils/aiCost';
+import { attachAutosave } from './translatorAutosave';
 
 export type TranslatorTab = 'transcribe' | 'translate' | 'dub';
 export type StatusFilter = 'all' | 'ok' | 'overflow' | 'error';
@@ -226,3 +227,5 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
     })),
   clearLogs: () => set({ logs: [] }),
 }));
+
+if (typeof window !== 'undefined' && window.localStorage) attachAutosave(useTranslatorStore, window.localStorage);

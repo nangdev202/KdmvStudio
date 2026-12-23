@@ -46,7 +46,8 @@ export function attachAutosave(store: Store, storage: Storage) {
   };
   restore();
   return store.subscribe((state, previous) => {
-    if (videoOf(state) !== videoOf(previous)) return restore();
+    // Opening a video, even the same one again, empties the list: put its lines back.
+    if (state.video !== previous.video && !state.segments.length) return restore();
     if (state.segments === previous.segments) return;
     // Transcription empties the list before refilling it, so an empty list is never saved.
     if (state.segments.length) write(storage, videoOf(state), state.segments);
