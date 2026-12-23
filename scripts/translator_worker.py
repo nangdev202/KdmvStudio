@@ -28,6 +28,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence
 
@@ -1070,41 +1071,54 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as err:
             return seg, None, err
 
+    def _all_results() -> Iterable[tuple[dict[str, Any], Optional[dict[str, Any]], Optional[Exception]]]:
+        refused: list[dict[str, Any]] = []
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for fut in as_completed([pool.submit(_dub_one, seg) for seg in segments]):
+                seg, res, err = fut.result()
+                # The online voice refuses some requests when many arrive at once; those are asked again later.
+                if err is not None and provider == "edge_tts" and str(seg.get("khmerText") or "").strip():
+                    refused.append(seg)
+                else:
+                    yield seg, res, err
+        if refused:
+            emit_log("WARN", f"Trying {len(refused)} refused line(s) again, one at a time…")
+        for seg in refused:
+            time.sleep(1.5)
+            yield _dub_one(seg)
+
     emit_progress(2, f"Synthesizing Khmer voice 0/{total} ({workers}× parallel)…")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_dub_one, seg) for seg in segments]
-        for fut in as_completed(futures):
-            seg, res, seg_err = fut.result()
-            done_count += 1
-            if seg_err is not None or res is None:
-                error_count += 1
-                emit_log("ERROR", f"Segment #{seg['index']} TTS error: {seg_err}")
-                emit(
-                    {
-                        "type": "segment_dubbed",
-                        "index": int(seg["index"]),
-                        "status": "error",
-                        "audioPath": "",
-                        "audioDurationSec": 0.0,
-                        "appliedSpeed": 1.0,
-                    }
+    for seg, res, seg_err in _all_results():
+        done_count += 1
+        if seg_err is not None or res is None:
+            error_count += 1
+            emit_log("ERROR", f"Segment #{seg['index']} TTS error: {seg_err}")
+            emit(
+                {
+                    "type": "segment_dubbed",
+                    "index": int(seg["index"]),
+                    "status": "error",
+                    "audioPath": "",
+                    "audioDurationSec": 0.0,
+                    "appliedSpeed": 1.0,
+                }
+            )
+        else:
+            if res["status"] == "overflow":
+                overflow_count += 1
+                slot = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
+                emit_log(
+                    "WARN",
+                    f"Segment #{seg['index']}: overflow ({res['audioDurationSec']:.2f}s > {slot:.2f}s at {res['appliedSpeed']:.2f}x).",
                 )
             else:
-                if res["status"] == "overflow":
-                    overflow_count += 1
-                    slot = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
-                    emit_log(
-                        "WARN",
-                        f"Segment #{seg['index']}: overflow ({res['audioDurationSec']:.2f}s > {slot:.2f}s at {res['appliedSpeed']:.2f}x).",
-                    )
-                else:
-                    ok_count += 1
-                emit({"type": "segment_dubbed", **res})
+                ok_count += 1
+            emit({"type": "segment_dubbed", **res})
 
-            emit_progress(
-                min(99, max(2, int((done_count / total) * 100))),
-                f"Synthesized Khmer voice {done_count}/{total}…",
-            )
+        emit_progress(
+            min(99, max(2, int((done_count / total) * 100))),
+            f"Synthesized Khmer voice {done_count}/{total}…",
+        )
 
     emit_progress(100, f"TTS done: {ok_count} OK, {overflow_count} overflow, {error_count} error")
     emit_log(
@@ -1185,6 +1199,105 @@ def escape_ffmpeg_filter_path(file_path: str) -> str:
     return str(file_path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def filter_file_args(ffmpeg: str, script: Path) -> list[str]:
+    """Reads the filter graph from a file. FFmpeg 7 added `-/option file`, and version 8 removed the old option."""
+    proc = subprocess.run(
+        [ffmpeg, "-version"], capture_output=True, text=True, errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+    old = re.match(r"ffmpeg version n?([1-6])\.", proc.stdout or "")
+    return ["-filter_complex_script" if old else "-/filter_complex", str(script)]
+
+
+MIX_GROUP = 80
+
+
+def premix_clips(ffmpeg: str, clips: list[tuple[float, str]], work_dir: Path) -> list[tuple[float, str]]:
+    """Join many dubbed clips into a few long tracks.
+
+    Windows limits a command to 32,767 characters, so hundreds of -i arguments cannot be passed at once.
+    """
+    if len(clips) <= MIX_GROUP:
+        return clips
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    tracks: list[tuple[float, str]] = []
+    for number, start in enumerate(range(0, len(clips), MIX_GROUP), start=1):
+        group = clips[start : start + MIX_GROUP]
+        offset = min(at for at, _ in group)
+        cmd = [ffmpeg, "-y"]
+        filters: list[str] = []
+        for idx, (at, clip_path) in enumerate(group):
+            cmd.extend(["-i", clip_path])
+            delay_ms = max(0, int(round((at - offset) * 1000)))
+            filters.append(f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}|{delay_ms}[d{idx}]")
+        labels = "".join(f"[d{idx}]" for idx in range(len(group)))
+        joined = f"amix=inputs={len(group)}:duration=longest:normalize=0" if len(group) > 1 else "anull"
+        filters.append(f"{labels}{joined}[aout]")
+        script = work_dir / f"premix_{number}.txt"
+        script.write_text(";\n".join(filters), encoding="utf-8")
+        track = work_dir / f"premix_{number}_{int(time.time() * 1000)}.wav"
+        cmd.extend([*filter_file_args(ffmpeg, script), "-map", "[aout]", "-c:a", "pcm_s16le", str(track)])
+        emit_progress(6, f"Joining voice clips {start + len(group)}/{len(clips)}…")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=creationflags)
+        script.unlink(missing_ok=True)
+        if proc.returncode != 0:
+            tail = (proc.stderr or "").strip().splitlines()[-3:]
+            raise RuntimeError(f"FFmpeg could not join the voice clips: {' '.join(tail)}")
+        tracks.append((offset, str(track)))
+    return tracks
+
+
+TRIM_SILENCE = (
+    "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.03,areverse,"
+    "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.08,areverse"
+)
+MAX_CATCH_UP = 1.3
+
+
+def _wav_seconds(path: str) -> float:
+    with wave.open(path) as clip:
+        return clip.getnframes() / float(clip.getframerate())
+
+
+def arrange_clips(ffmpeg: str, clips: list[tuple[float, str]], work_dir: Path) -> list[tuple[float, str]]:
+    """Stop dubbed lines talking over each other.
+
+    Voices pad each line with silence, which is cut. A line that still runs into the next one is sped up,
+    and if that is not enough the next line starts a little later and catches up at the next pause.
+    """
+    clips = sorted(clips)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    def _run(source: str, target: Path, filters: str) -> str:
+        proc = subprocess.run(
+            [ffmpeg, "-y", "-i", source, "-af", filters, "-c:a", "pcm_s16le", str(target)],
+            capture_output=True, creationflags=creationflags, check=False,
+        )
+        return str(target) if proc.returncode == 0 and _wav_seconds(str(target)) > 0.05 else source
+
+    emit_progress(5, f"Trimming silence from {len(clips)} voice clips…")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        trimmed = list(pool.map(lambda pair: _run(pair[1][1], work_dir / f"trim_{pair[0]:05d}.wav", TRIM_SILENCE), enumerate(clips)))
+
+    placed: list[tuple[float, str]] = []
+    free_from = 0.0
+    worst_lag = 0.0
+    for number, ((start, _), path) in enumerate(zip(clips, trimmed)):
+        begin = max(start, free_from)
+        length = _wav_seconds(path)
+        if number + 1 < len(clips):
+            room = max(0.3, clips[number + 1][0] - begin)
+            speed = min(MAX_CATCH_UP, length / room)
+            if speed > 1.02:
+                path = _run(path, work_dir / f"fast_{number:05d}.wav", f"atempo={speed:.4f}")
+                length = _wav_seconds(path)
+        worst_lag = max(worst_lag, begin - start)
+        free_from = begin + length
+        placed.append((begin, path))
+    emit_log("INFO", f"Arranged {len(placed)} voice clips without overlap; the latest one starts {worst_lag:.1f}s after its subtitle.")
+    return placed
+
+
 def action_mix_audio(payload: dict[str, Any]) -> dict[str, Any]:
     """Render all timestamped dubbed Khmer clips into one synced WAV track for the Timeline Editor."""
     ffmpeg = find_ffmpeg(payload.get("ffmpegBinary"))
@@ -1209,6 +1322,7 @@ def action_mix_audio(payload: dict[str, Any]) -> dict[str, Any]:
     out_wav = out_dir / f"khmer_dub_track_{int(time.time() * 1000)}.wav"
     filter_file = out_dir / f"mix_{int(time.time() * 1000)}.txt"
 
+    dubbed_clips = premix_clips(ffmpeg, arrange_clips(ffmpeg, dubbed_clips, out_dir), out_dir)
     cmd: list[str] = [ffmpeg, "-y"]
     filters: list[str] = []
     labels: list[str] = []
@@ -1232,7 +1346,7 @@ def action_mix_audio(payload: dict[str, Any]) -> dict[str, Any]:
         )
 
     filter_file.write_text(";\n".join(filters), encoding="utf-8")
-    cmd.extend(["-filter_complex_script", str(filter_file), "-map", "[aout]", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(out_wav)])
+    cmd.extend([*filter_file_args(ffmpeg, filter_file), "-map", "[aout]", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(out_wav)])
 
     emit_progress(30, "Mixing synced Khmer dub track for Timeline Editor…")
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -1298,6 +1412,7 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
                 + (f" ({fonts_dir})." if fonts_dir else "."),
             )
 
+        dubbed_clips = premix_clips(ffmpeg, arrange_clips(ffmpeg, dubbed_clips, work_dir), work_dir)
         args: list[str] = ["-y", "-i", str(video["filePath"])]
         for _start, clip_path in dubbed_clips:
             args.extend(["-i", clip_path])
@@ -1342,7 +1457,7 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
         filter_script = work_dir / f"filter_{int(time.time())}.txt"
         filter_script.write_text(";\n".join(filters), encoding="utf-8")
 
-        cmd = [ffmpeg] + args + ["-filter_complex_script", str(filter_script), "-map", video_map, "-map", "[aout]"]
+        cmd = [ffmpeg] + args + [*filter_file_args(ffmpeg, filter_script), "-map", video_map, "-map", "[aout]"]
         if ass_path:
             prof = payload.get("deviceProfile") or {}
             hw_enc = str(prof.get("hwEncoder") or "libx264")
@@ -1364,10 +1479,13 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
         emit_progress(10, "Rendering dubbed MP4 via FFmpeg…")
 
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        # Messages go to a file: a pipe that is only read at the end fills up and freezes FFmpeg.
+        error_log = work_dir / "ffmpeg_messages.log"
+        error_stream = error_log.open("w", encoding="utf-8", errors="replace")
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=error_stream,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -1384,8 +1502,9 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
                 except ValueError:
                     pass
 
-        stderr_text = proc.stderr.read() if proc.stderr else ""
         ret = proc.wait()
+        error_stream.close()
+        stderr_text = error_log.read_text(encoding="utf-8", errors="replace")
         if ret != 0:
             tail = (stderr_text or "").strip().splitlines()[-4:]
             raise RuntimeError(f"FFmpeg export failed (code {ret}): {' '.join(tail)}")

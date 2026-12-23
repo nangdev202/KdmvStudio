@@ -125,7 +125,9 @@ ipcMain.handle('tts:health', ttsHealth);
 require('./diagnostics.cjs').registerDiagnostics({ app, ipcMain, dialog, BrowserWindow, ttsHealth, deviceProfile: () => getDeviceProfile() });
 ipcMain.handle('tts:synthesize', async(event,req)=>{
   const requestId=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();ttsRequests.set(requestId,controller);
-  const timeoutMs=Math.max(5000,Math.min(600000,Number(req.timeoutMs)||ai.ttsOptions().timeoutMs||120000));let timedOut=false;
+  // The local model loads on first use and is slow on a small GPU, so it gets much longer.
+  const local=(req.provider||ai.getSettings().routes.tts.primaryProvider)==='voxcpm2_local';
+  const timeoutMs=local?900000:Math.max(5000,Math.min(600000,Number(req.timeoutMs)||ai.ttsOptions().timeoutMs||120000));let timedOut=false;
   const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs);
   try{const settings=ai.getSettings();const route=req.route||{...settings.routes.tts,primaryProvider:req.provider||settings.routes.tts.primaryProvider,fallbackOrder:settings.routes.tts.fallbackOrder};const cfg={outputDir:path.join(app.getPath('userData'),'generated-audio'),pythonBinary:tools.pythonBinary(),ttsScriptPath:resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER,tools.script('tts_worker.py')),setupHint:tools.SETUP,providers:ttsProviders()};const result=await synthesizeTts({...req,route},cfg,controller.signal);return timedOut?{...result,ok:false,error:'TTS synthesis timed out.',errorCode:'TIMEOUT'}:result;}
   finally{clearTimeout(timer);ttsRequests.delete(requestId);}

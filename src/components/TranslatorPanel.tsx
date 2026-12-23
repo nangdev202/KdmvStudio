@@ -164,9 +164,19 @@ function syncTranslatorSubtitlesToTimeline(segments: TranslatorSegment[], force 
     };
   });
 
-  useTimelineStore.setState((s) => ({
-    clips: [...s.clips.filter((c) => !c.id.startsWith('vts-sub-')), ...nextCaptionClips],
-  }));
+  useTimelineStore.setState((s) => {
+    // A subtitle already on the timeline keeps the style and position it was given there.
+    const placed = new Map(s.clips.filter((c) => c.id.startsWith('vts-sub-')).map((c) => [c.id, c]));
+    return {
+      clips: [
+        ...s.clips.filter((c) => !c.id.startsWith('vts-sub-')),
+        ...nextCaptionClips.map((next) => {
+          const old = placed.get(next.id);
+          return old ? { ...next, textStyle: old.textStyle, transform: old.transform, color: old.color } : next;
+        }),
+      ],
+    };
+  });
 }
 
 /** Shared event subscription & config hydration for the integrated Editor Translator. */
@@ -499,6 +509,8 @@ export function TranslatorSidebar() {
     setBusyAction('dub_all');
     setProgress(2, label);
     try {
+      // Subtitles go on the timeline first: voicing a long video can take hours.
+      syncTranslatorSubtitlesToTimeline(useTranslatorStore.getState().segments, true);
       await dubSegments(targetSegments);
     } catch (err) {
       appendLog('ERROR', `Khmer voice generation failed: ${(err as Error).message}`);

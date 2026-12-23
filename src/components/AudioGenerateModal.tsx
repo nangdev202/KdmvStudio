@@ -17,6 +17,9 @@ import { SubtitleVoiceoverTab } from './captions/SubtitleVoiceoverTab';
 import { mediaUrl } from '../utils/media';
 import { speak } from '../utils/speak';
 import { VoiceProviderSelect } from './AiProviderControls';
+import { useAiStore } from '../store/useAiStore';
+import { useProjectStore } from '../store/useProjectStore';
+import { PROVIDERS } from '../utils/aiRouter';
 
 const LANGUAGES = Object.keys(TTS_LANGUAGE_LABELS) as TtsLanguage[];
 
@@ -27,6 +30,9 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     [allClips]
   );
 
+  const provider = useAiStore((s) => s.settings.voiceover);
+  // VoxCPM2 speaks in its own voice: the Edge voice list, speed and pitch do not apply to it.
+  const vox = provider !== 'edge_tts';
   const [mode, setMode] = useState<AudioGenMode>(initialMode);
   const [text, setText] = useState('');
   const [lang, setLang] = useState<TtsLanguage>('km');
@@ -50,13 +56,21 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     if (first) setVoice(first.id);
   };
 
+  /** Says so when another engine had to stand in for the chosen one. */
+  const speakAndReport = async (request: Parameters<typeof speak>[0]) => {
+    const spoken = await speak(request);
+    const failed = spoken.attempts[0];
+    if (failed) useProjectStore.setState({ notice: `Voice made with ${PROVIDERS[spoken.provider].label}: ${PROVIDERS[failed.provider].label} failed (${failed.error})` });
+    return spoken.value;
+  };
+
   const previewVoice = async () => {
     if (!window.kdmv) return setError('Voice preview works only in the desktop app.');
     const sample = text.trim().slice(0, 120) || (lang === 'km' ? 'សួស្តី! នេះជាសំឡេងសាកល្បង។' : 'Hello! This is a voiceover preview.');
     setPreviewing(true);
     setError('');
     try {
-      const { value: result } = await speak({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch });
+      const result = await speakAndReport({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch });
       previewAudioRef.current?.pause();
       const audio = new Audio(mediaUrl(result.filePath!));
       previewAudioRef.current = audio;
@@ -76,7 +90,7 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     try {
       const result =
         mode === 'tts'
-          ? (await speak({ mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch })).value
+          ? await speakAndReport({ mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch })
           : await window.kdmv.generateAudio({ mode, prompt, durationSec: duration, mood, role: mode });
       if (!result.ok || !result.filePath) throw new Error(result.error ?? 'No audio was made.');
       await useMediaStore.getState().importPaths([result.filePath]);
@@ -144,8 +158,12 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
               <div className="studio-card">
                 <div className="studio-card-head">
                   <span>Voice & Script</span>
-                  <span className="studio-badge-accent">Edge Neural + gTTS</span>
+                  <span className="studio-badge-accent">{PROVIDERS[provider].label}</span>
                 </div>
+                <label className="studio-field" style={{ marginBottom: 10 }}>
+                  <span>Voice engine</span>
+                  <VoiceProviderSelect className="design-select" />
+                </label>
                 <div className="studio-grid-2">
                   <label className="studio-field">
                     <span>Language</span>
@@ -157,16 +175,18 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
                       ))}
                     </select>
                   </label>
-                  <label className="studio-field">
-                    <span>Voice</span>
-                    <select className="design-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
-                      {voicesForLang.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  {!vox && (
+                    <label className="studio-field">
+                      <span>Voice</span>
+                      <select className="design-select" value={voice} onChange={(e) => setVoice(e.target.value)}>
+                        {voicesForLang.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
                 </div>
                 <textarea
                   className="text-words studio-textarea"
@@ -175,15 +195,21 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
                   onChange={(e) => setText(e.target.value)}
                   placeholder="សួស្តីអ្នកទាំងអស់គ្នា / Type your voiceover script…"
                 />
-                <SliderInput label="Speed" value={speed} min={0.6} max={1.6} step={0.05} suffix="x" onChange={setSpeed} />
-                <SliderInput label="Pitch" value={pitch} min={-6} max={6} suffix=" st" onChange={setPitch} />
+                {vox ? (
+                  <p className="studio-subnote">VoxCPM2 takes its voice style from Settings → Voice. The first line also loads the model, so it takes longer.</p>
+                ) : (
+                  <>
+                    <SliderInput label="Speed" value={speed} min={0.6} max={1.6} step={0.05} suffix="x" onChange={setSpeed} />
+                    <SliderInput label="Pitch" value={pitch} min={-6} max={6} suffix=" st" onChange={setPitch} />
+                  </>
+                )}
               </div>
 
               <label className={`toggle-card ${captionsToggle ? 'checked' : ''}`}>
                 <input type="checkbox" checked={captionsToggle} onChange={(e) => setCaptionsToggle(e.target.checked)} />
                 <div className="toggle-copy">
                   <strong>Add matching karaoke captions</strong>
-                  <span>Syncs generated subtitle words to exact Edge TTS word timings.</span>
+                  <span>{vox ? 'Adds captions for the script.' : 'Syncs generated subtitle words to exact Edge TTS word timings.'}</span>
                 </div>
               </label>
 

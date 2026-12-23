@@ -2806,3 +2806,10 @@ button,input,select,textarea,option{font-family:var(--font-ui)}
 html[lang=km] .ed-tr-sidebar .vts-tab{flex-direction:column;gap:2px;padding:4px 2px;white-space:nowrap;font-size:10.5px}
 html[lang=km] .ed-tr-inspector .vts-filter-chips{gap:4px}
 html[lang=km] .ed-tr-inspector .vts-chip{padding:0 7px;font-size:10.5px}
+
+/* A long episode has hundreds of subtitle cards; only the ones on screen are laid out and painted. */
+.ed-tr-seg-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 170px;
+  flex-shrink: 0;
+}
