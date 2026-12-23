@@ -40,7 +40,14 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
   if (!['denoise', 'dereverb', 'stems'].includes(mode)) throw new Error('Unknown audio tool.');
   let child;
   let cancelled = false;
-  const stem = `${path.basename(source, path.extname(source))}-${crypto.randomUUID().slice(0, 8)}`;
+  // Splitting a long video takes minutes, so the same file is always written under the same name and reused.
+  let tag = crypto.randomUUID().slice(0, 8);
+  if (mode === 'stems' && fs.existsSync(source)) {
+    const info = fs.statSync(source);
+    tag = crypto.createHash('sha1').update(`${path.resolve(source)}|${info.size}|${info.mtimeMs}`).digest('hex').slice(0, 8);
+  }
+  const stem = `${path.basename(source, path.extname(source))}-${tag}`;
+  const finished = (role) => ({ role, path: path.join(outDir, `${stem}-${role}.wav`) });
 
   /** Runs one program. `percentOf` turns a line of its log into 0..1, which lands between `from` and `to`. */
   const step = (command, args, percentOf, from, to) => new Promise((resolve, reject) => {
@@ -73,6 +80,8 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
   };
 
   async function work() {
+    const earlier = [finished('vocals'), finished('music')];
+    if (mode === 'stems' && earlier.every((f) => fs.existsSync(f.path))) return earlier;
     fs.mkdirSync(outDir, { recursive: true });
     const temp = fs.mkdtempSync(path.join(outDir, '.work-'));
     try {
@@ -112,16 +121,27 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
 }
 
 /** One job at a time, per app. */
-function registerAudioCleanup({ app, ipcMain }) {
+function registerAudioCleanup({ app, ipcMain, otherPython }) {
   let current = null;
-  ipcMain.handle('audioClean:status', () => status());
+  /** The voice engine's own Python, which may have the GPU, is used when it has the tool. */
+  const pythonFor = async (mode) => {
+    const other = otherPython?.();
+    return other && mode !== 'denoise' && (await status(other))[mode]?.available ? other : pythonBinary();
+  };
+  ipcMain.handle('audioClean:status', async () => {
+    const [own, other] = await Promise.all([status(), otherPython ? status(otherPython()) : null]);
+    for (const mode of ['dereverb', 'stems']) if (other?.[mode]?.available) own[mode] = other[mode];
+    return own;
+  });
   ipcMain.handle('audioClean:run', async (event, { mode, source }) => {
     if (current) return { ok: false, error: 'Another clean-up is still running.' };
     try {
       if (!path.isAbsolute(source || '') || !fs.existsSync(source)) throw new Error('The source file was not found.');
+      current = { cancel: () => {} };
+      const tools = { ffmpeg: ffmpegBinary(), python: await pythonFor(mode), spawn };
       current = run({ mode, source, outDir: path.join(app.getPath('userData'), 'audio-cleanup') }, (percent) => {
         if (!event.sender.isDestroyed()) event.sender.send('audioClean:progress', { percent });
-      });
+      }, tools);
       return { ok: true, files: await current.promise };
     } catch (error) {
       return { ok: false, canceled: error.message === 'Cancelled', error: error.message };

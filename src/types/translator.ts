@@ -42,6 +42,10 @@ export interface TranslatorSettings {
   khmerVoice: string;
   speechSpeed: number;
   bgAudioVolume: number;
+  /** Remove only the voices from the original sound, keeping its music and effects. */
+  keepBackground?: boolean;
+  /** Level of that music and effects track, 0 to 1 (100%). */
+  musicVolume?: number;
   muteOriginalAudio: boolean;
   burnSubtitles: boolean;
   voxcpmModelPath: string;

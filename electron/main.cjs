@@ -222,7 +222,7 @@ ipcMain.handle('project:open', (_e) => projectIo.open(BrowserWindow.fromWebConte
 ipcMain.handle('project:relink-pick', (_e) => projectIo.relink(BrowserWindow.fromWebContents(_e.sender)));
 ipcMain.handle('project:recovery-save', (_e, snapshot) => projectIo.writeRecovery(app.getPath('userData'), snapshot));
 ipcMain.handle('project:recovery-list', () => projectIo.listRecovery(app.getPath('userData')));
-require('./audioCleanup.cjs').registerAudioCleanup({ app, ipcMain });
+require('./audioCleanup.cjs').registerAudioCleanup({ app, ipcMain, otherPython: voxPython });
 let uncleanExit = false;
 app.whenReady().then(() => { uncleanExit = projectIo.beginSession(app.getPath('userData')); });
 app.on('will-quit', () => projectIo.endSession(app.getPath('userData')));

@@ -15,7 +15,7 @@ const DEFAULTS = {
     voxcpm2_remote: { timeoutSec: 120, retries: 2, url: '' },
   },
   translate: 'auto',
-  voiceover: 'edge_tts',
+  voiceover: 'voxcpm2_local',
   allowCloudFallback: false,
   translation: { tone: 'natural', instructions: '' },
   voxcpm: { remoteType: 'custom', cfgValue: 2, steps: 10, normalize: false, denoise: false, retryBadcase: true, device: 'auto', style: '' },

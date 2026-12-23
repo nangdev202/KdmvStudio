@@ -26,6 +26,8 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { useTimelineStore } from '../store/useTimelineStore';
 import { useProjectStore } from '../store/useProjectStore';
 import { useTranslatorStore, type StatusFilter, type TranslatorTab } from '../store/useTranslatorStore';
+import { attachSubtitleWriteback } from '../store/subtitleWriteback';
+import { setSubtitlesShown } from '../store/subtitleVisibility';
 import type { TranslatorSegment, TranslatorVideoMeta } from '../types/translator';
 import { isLocalPath, mediaUrl } from '../utils/media';
 import { generateSrtSubtitles, parseSrt } from '../utils/srtSubtitles';
@@ -115,6 +117,8 @@ function statusBucket(status: string): 'ok' | 'overflow' | 'error' | 'other' {
   return 'other';
 }
 
+attachSubtitleWriteback(useTimelineStore, useTranslatorStore);
+
 /** Syncs Translator segments directly onto the Timeline's 'Khmer Subtitles' text track (live, zero duplicates). */
 function syncTranslatorSubtitlesToTimeline(segments: TranslatorSegment[], force = false) {
   if (!force && !useSettingsStore.getState().autoSyncSubtitlesToTimeline) return;
@@ -159,7 +163,8 @@ function syncTranslatorSubtitlesToTimeline(segments: TranslatorSegment[], force 
         karaoke: false,
         karaokeHighlight: false,
       },
-      transform: { x: 0, y: 36, scale: 1, rotation: 0, opacity: 1 },
+      // counted from the middle of a 1080 frame: 380 is the caption line near the bottom
+      transform: { x: 0, y: 380, scale: 1, rotation: 0, opacity: 1 },
       color: '#1e3a5f',
     };
   });
@@ -520,11 +525,48 @@ export function TranslatorSidebar() {
     }
   };
 
+  /** The original sound without its voices, or null when that is not wanted. Throws if it cannot be made. */
+  const backgroundStem = async (filePath: string): Promise<string | null> => {
+    if (!settings.keepBackground) return null;
+    setProgress(3, 'Removing the original voices (keeping music and effects)…');
+    const stop = window.kdmv!.onAudioCleanProgress(({ percent }) => setProgress(percent, 'Removing the original voices (keeping music and effects)…'));
+    try {
+      const res = await window.kdmv!.audioCleanRun({ mode: 'stems', source: filePath });
+      const music = res.ok ? res.files?.find((f) => f.role === 'music') : undefined;
+      if (!music) throw new Error(res.error || 'Voice removal failed.');
+      return music.path;
+    } finally {
+      stop();
+    }
+  };
+
+  /** A music track already on the timeline follows the slider, so it can be heard while adjusting. */
+  const handleMusicVolume = (musicVolume: number) => {
+    patchSettings({ musicVolume });
+    const timeline = useTimelineStore.getState();
+    timeline.clips
+      .filter((c) => c.type === 'audio' && c.name.endsWith('(Music & Effects)'))
+      .forEach((c) => timeline.previewProperties(c.id, { volume: musicVolume }));
+  };
+
   const handleApplyToTimeline = async () => {
     if (!video) {
       appendLog('WARN', 'Import a video first.');
       return;
     }
+    let musicPath: string | null = null;
+    if (settings.keepBackground) {
+      setBusyAction('mix_audio');
+      try {
+        musicPath = await backgroundStem(video.filePath);
+      } catch (err) {
+        appendLog('ERROR', `Nothing was applied: ${(err as Error).message}`);
+        setBusyAction(null);
+        return;
+      }
+      setBusyAction(null);
+    }
+
     let mixedAudioPath: string | null = null;
     if (hasDubbed && window.kdmv?.translatorRun) {
       setBusyAction('mix_audio');
@@ -543,14 +585,22 @@ export function TranslatorSidebar() {
 
     const mediaStore = useMediaStore.getState();
     const timeline = useTimelineStore.getState();
-    await mediaStore.importPaths([video.filePath, ...(mixedAudioPath ? [mixedAudioPath] : [])]);
+    await mediaStore.importPaths([video.filePath, ...(mixedAudioPath ? [mixedAudioPath] : []), ...(musicPath ? [musicPath] : [])]);
+    // Applying again replaces the earlier tracks instead of playing on top of them.
+    timeline.editClips((list) => list.filter((c) => !(c.type === 'audio' && (
+      (mixedAudioPath && c.name.endsWith('(Khmer Dub)')) || c.name.endsWith('(Music & Effects)')))));
+    const title = video.fileName.replace(/\.[^.]+$/, '');
 
     const videoDur = video.durationSec || 10;
+    // Timeline volume runs from 0 to 1 (100%), the same scale as the background setting.
+    const background = musicPath || settings.muteOriginalAudio ? 0 : settings.bgAudioVolume;
     const existingVideo = timeline.clips.find((c) => c.src === video.filePath && c.type === 'video');
-    if (existingVideo) {
-      timeline.updateProperties(existingVideo.id, {
-        volume: settings.muteOriginalAudio ? 0 : Math.round(settings.bgAudioVolume * 100),
-      });
+    // Sound that was split off the video is what plays, so the setting goes there.
+    const splitAudio = timeline.clips.filter((c) => c.src === video.filePath && c.type === 'audio');
+    if (splitAudio.length) {
+      for (const clip of splitAudio) timeline.updateProperties(clip.id, { volume: background });
+    } else if (existingVideo) {
+      timeline.updateProperties(existingVideo.id, { volume: background });
     } else {
       timeline.addClip({
         trackId: 'video-1',
@@ -561,7 +611,7 @@ export function TranslatorSidebar() {
         duration: videoDur,
         inPoint: 0,
         outPoint: videoDur,
-        volume: settings.muteOriginalAudio ? 0 : Math.round(settings.bgAudioVolume * 100),
+        volume: background,
         transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
         color: '#2b6570',
       });
@@ -572,15 +622,32 @@ export function TranslatorSidebar() {
         trackId: 'audio-1',
         type: 'audio',
         src: mixedAudioPath,
-        name: `${video.fileName.replace(/\.[^.]+$/, '')} (Khmer Dub)`,
+        name: `${title} (Khmer Dub)`,
         startTime: 0,
         duration: videoDur,
         inPoint: 0,
         outPoint: videoDur,
-        volume: 100,
+        volume: 1,
         audioRole: 'dialogue',
         transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
         color: '#0e7490',
+      });
+    }
+
+    if (musicPath) {
+      timeline.addClip({
+        trackId: timeline.ensureTrack('audio', 'Music & Effects'),
+        type: 'audio',
+        src: musicPath,
+        name: `${title} (Music & Effects)`,
+        startTime: 0,
+        duration: videoDur,
+        inPoint: 0,
+        outPoint: videoDur,
+        volume: settings.musicVolume ?? 1,
+        audioRole: 'music',
+        transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+        color: '#5b4a8a',
       });
     }
 
@@ -603,7 +670,10 @@ export function TranslatorSidebar() {
     setBusyAction('export');
     setProgress(2, 'Exporting dubbed MP4…');
     try {
+      const backgroundAudioPath = await backgroundStem(video.filePath);
       const res = await window.kdmv.translatorRun<{ canceled?: boolean; outputPath?: string }>('export', {
+        backgroundAudioPath,
+        musicVolume: settings.musicVolume ?? 1,
         video,
         segments,
         outputPath,
@@ -714,6 +784,8 @@ export function TranslatorSidebar() {
     if (pipeline.running) return pipeline.cancel();
     if (!window.kdmv?.translatorCancel) return;
     cancelTranslate.current = true;
+    // voice removal is a separate job from the translator's
+    void window.kdmv.audioCleanCancel?.();
     await window.kdmv.translatorCancel();
     setBusyAction(null);
   };
@@ -1108,11 +1180,34 @@ export function TranslatorSidebar() {
               <label className="vts-check">
                 <input
                   type="checkbox"
-                  checked={settings.burnSubtitles}
-                  onChange={(e) => patchSettings({ burnSubtitles: e.target.checked })}
+                  checked={Boolean(settings.keepBackground)}
+                  onChange={(e) => patchSettings({ keepBackground: e.target.checked })}
                   disabled={isBusy}
                 />
-                <span>{tr("Burn-in Khmer subtitles")}</span>
+                <span>{tr("Keep music and sound effects (remove only the voices)")}</span>
+              </label>
+              {settings.keepBackground && (
+                <label className="vts-field">
+                  <span>{tr("Music volume")} <b>{Math.round((settings.musicVolume ?? 1) * 100)}%</b></span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round((settings.musicVolume ?? 1) * 100)}
+                    onChange={(e) => handleMusicVolume(Number(e.target.value) / 100)}
+                    disabled={isBusy}
+                  />
+                </label>
+              )}
+              <label className="vts-check">
+                <input
+                  type="checkbox"
+                  checked={settings.burnSubtitles}
+                  onChange={(e) => setSubtitlesShown(e.target.checked)}
+                  disabled={isBusy}
+                />
+                <span>{tr("Show subtitles (preview and MP4)")}</span>
               </label>
               <button className="vts-btn-secondary" title={tr("Add the dubbed voice and subtitles to the timeline")} onClick={() => void handleApplyToTimeline()} disabled={!hasVideo || isBusy}>
                 <Clapperboard size={13} />{' '}{tr("Apply to Timeline")}

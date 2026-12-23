@@ -1435,10 +1435,19 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
                 f"apad,atrim=duration={total_dur:.3f}[dub_bus]"
             )
 
-        use_bg = bool(video.get("hasAudio")) and (not mute_orig) and bg_vol > 0.001
+        # Music and effects with the voices removed replace the original sound, at full volume.
+        background = str(payload.get("backgroundAudioPath") or "")
+        if background and not Path(background).exists():
+            raise RuntimeError("The music and effects track was not found. Export again to rebuild it.")
+        bg_source = "[0:a]"
+        if background:
+            args.extend(["-i", background])
+            bg_source, bg_vol, mute_orig = f"[{len(dubbed_clips) + 1}:a]", float(payload.get("musicVolume", 1.0)), False
+
+        use_bg = bool(background or video.get("hasAudio")) and (not mute_orig) and bg_vol > 0.001
         if use_bg:
             filters.append(
-                f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={max(0.0, min(1.0, bg_vol)):.3f}[bg_bus]"
+                f"{bg_source}aformat=sample_rates=48000:channel_layouts=stereo,volume={max(0.0, min(1.0, bg_vol)):.3f}[bg_bus]"
             )
             filters.append("[bg_bus][dub_bus]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]")
         else:

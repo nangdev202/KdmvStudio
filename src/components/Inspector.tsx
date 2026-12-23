@@ -35,7 +35,8 @@ export function Inspector() {
   const update = useTimelineStore((s) => s.updateTransform);
   const resetTransform = useTimelineStore((s) => s.resetTransform);
   const extractAudio = useTimelineStore((s) => s.extractAudioFromClip);
-  const [chosen, setTab] = useState<Tab>('Video');
+  // Until a tab is picked, each kind of clip opens on its first one: a subtitle on its words.
+  const [chosen, setTab] = useState<Tab | null>(null);
 
   if (!clip) {
     return (
@@ -77,7 +78,7 @@ export function Inspector() {
       : clip.type === 'text'
       ? ['Text', 'Video']
       : ['Video', 'Audio', 'Speed'];
-  const tab = tabs.includes(chosen) ? chosen : tabs[0];
+  const tab = chosen && tabs.includes(chosen) ? chosen : tabs[0];
   const visual = clip.type === 'video' || clip.type === 'overlay';
   const isVideoFile = visual && mediaKind(clip.src) === 'video';
 

@@ -2813,3 +2813,8 @@ html[lang=km] .ed-tr-inspector .vts-chip{padding:0 7px;font-size:10.5px}
   contain-intrinsic-size: auto 170px;
   flex-shrink: 0;
 }
+
+/* A subtitle clicked on the timeline, edited in place of the Translate page's line list. */
+.ed-tr-subedit{display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0}
+.ed-tr-subedit>button{flex:none;margin:6px 8px 0}
+.ed-tr-subedit>.inspector{flex:1;min-height:0}

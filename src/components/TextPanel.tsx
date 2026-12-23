@@ -30,6 +30,15 @@ export function TextPanel({ clipId }: { clipId: string }) {
     ...clip.textStyle,
   };
   const set = (p: Record<string, unknown>) => update(clipId, { textStyle: { ...style, ...p } as any });
+  const edit = useTimelineStore((s) => s.editClips);
+  const end = clip.startTime + clip.duration;
+  const retime = (start: number, stop: number) => {
+    if (!Number.isFinite(start) || !Number.isFinite(stop)) return;
+    const startTime = Math.max(0, start);
+    const duration = Math.max(0.1, stop - startTime);
+    if (Math.abs(startTime - clip.startTime) < 0.005 && Math.abs(duration - clip.duration) < 0.005) return;
+    edit((list) => list.map((c) => (c.id === clipId ? { ...c, startTime, duration, outPoint: c.inPoint + duration, captionWords: undefined } : c)));
+  };
 
   return (
     <>
@@ -53,6 +62,23 @@ export function TextPanel({ clipId }: { clipId: string }) {
           }}
         />
         <SliderInput label="Size" value={style.fontSize} min={20} max={240} suffix="px" onChange={(v) => set({ fontSize: v })} />
+      </PanelSection>
+
+      <PanelSection title="Timing">
+        {([['Start', clip.startTime], ['End', end]] as const).map(([label, value]) => (
+          <div className="field" key={`${label}-${clip.id}-${value}`}>
+            <span>{label}</span>
+            <input
+              type="number"
+              step={0.1}
+              min={0}
+              defaultValue={Number(value.toFixed(2))}
+              onBlur={(e) => e.target.value !== '' && (label === 'Start' ? retime(Number(e.target.value), end) : retime(clip.startTime, Number(e.target.value)))}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            />
+            <small>s</small>
+          </div>
+        ))}
       </PanelSection>
 
       <PanelSection title="Animation (In / Out / Loop)">

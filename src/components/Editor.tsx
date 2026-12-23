@@ -67,6 +67,7 @@ import { TranslatorSegmentsInspector, TranslatorSidebar } from './TranslatorPane
 import { Button } from './ui/Button';
 import { useEditorStore } from '../store/editorStore';
 import { useTimelineStore } from '../store/useTimelineStore';
+import { captionTracksOf, setSubtitlesShown } from '../store/subtitleVisibility';
 import type { AssetTab, TrackKind } from '../types/editor';
 import type { AudioGenMode } from '../types/audioGen';
 import { formatTime } from '../utils/formatTime';
@@ -112,6 +113,9 @@ export function Editor() {
   const [audioGenModal, setAudioGenModal] = useState<{ open: boolean; mode?: AudioGenMode }>({ open: false });
   const [showExport, setShowExport] = useState(false);
   const tr = useT();
+  const textSelected = timeline.clips.find((c) => c.id === timeline.selectedClipId)?.type === 'text';
+  const captionTracks = captionTracksOf(timeline.tracks, timeline.clips);
+  const subtitlesShown = captionTracks.some((t) => !t.hidden);
   const request = useEditorStore((s) => s.request);
   const [menuOpen, setMenuOpen] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
@@ -701,6 +705,16 @@ export function Editor() {
               <span className="muted">1080p</span>
             </div>
             <div className="ratio">
+              {captionTracks.length > 0 && (
+                <button
+                  className={subtitlesShown ? 'selected' : ''}
+                  aria-pressed={subtitlesShown}
+                  title={tr("Show or hide subtitles in the preview and in Export")}
+                  onClick={() => setSubtitlesShown(!subtitlesShown)}
+                >
+                  {subtitlesShown ? <Eye size={13} /> : <EyeOff size={13} />}{' '}{tr("Subtitles")}
+                </button>
+              )}
               <span className="muted">Aspect ratio</span>
               {(['16:9', '9:16', '1:1', '4:3'] as const).map((r) => (
                 <button className={state.aspectRatio === r ? 'selected' : ''} onClick={() => setRatio(r)} key={r}>
@@ -774,7 +788,19 @@ export function Editor() {
             window.addEventListener('mouseup', up);
           }}
         />
-        {state.activeTab === 'Translate' ? <TranslatorSegmentsInspector /> : <Inspector />}
+        {state.activeTab !== 'Translate' ? (
+          <Inspector />
+        ) : textSelected ? (
+          // a clicked subtitle is edited here; going back returns to the line list
+          <div className="ed-tr-subedit">
+            <button type="button" className="vts-btn-secondary" onClick={() => useTimelineStore.getState().selectClip(null)}>
+              ← {tr("Khmer Segments")}
+            </button>
+            <Inspector />
+          </div>
+        ) : (
+          <TranslatorSegmentsInspector />
+        )}
       </section>
 
       {audioGenModal.open && <AudioGenerateModal initialMode={audioGenModal.mode} onClose={() => setAudioGenModal({ open: false })} />}
