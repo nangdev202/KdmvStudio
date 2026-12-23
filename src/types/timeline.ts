@@ -1,4 +1,8 @@
 import type { TextStyle } from './editor';
+export type CaptionFontFamily='Kantumruy Pro'|'Khmer OS Siemreap'|'Khmer OS Muol Light'|'Noto Sans Khmer'|'Battambang'|'Inter'|'Montserrat'|'Bebas Neue';
+export type TextAnimationName='none'|'fade'|'pop'|'slide-up'|'bounce';
+export type TextAnimationPreset=TextAnimationName;
+export interface TextStyleConfig { content:string; fontFamily:CaptionFontFamily; fontSize:number; color:string; strokeColor:string; strokeWidth:number; backgroundColor?:string; inAnim:TextAnimationName; outAnim:TextAnimationName; loopAnim:TextAnimationName; animDurationSec:number; karaokeHighlight:boolean; words?:unknown; }
 export type SpeedMode='custom'|'curve'; export type SpeedPreset='Montage'|'Hero'|'Bullet'|'Jump Cut'|'Reset';
 export interface SpeedPoint{x:number;y:number}
 export interface SpeedCurveConfig{mode:SpeedMode;speed:number;reversed:boolean;preset:SpeedPreset;points:SpeedPoint[]}

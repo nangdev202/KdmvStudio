@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { ProjectState } from "../src/types/projectFile";
+export const CAPTION_FONT_SEARCH_PATHS = ['/Library/Fonts', '/System/Library/Fonts', '/usr/share/fonts', '/usr/local/share/fonts', 'Noto Sans Khmer', 'Battambang', 'Khmer OS Muol Light'];
 export interface ExportProgress { percent:number; frame:number; fps:number; outTimeSec:number }
 export interface ExportInput { project:ProjectState; output:string; width?:number; height?:number; ffmpeg?:string; signal?:AbortSignal; onProgress?:(p:ExportProgress)=>void }
 const esc=(v:string)=>v.replace(/\\/g,"\\\\").replace(/:/g,"\\:").replace(/'/g,"\\'").replace(/%/g,"\\%");
