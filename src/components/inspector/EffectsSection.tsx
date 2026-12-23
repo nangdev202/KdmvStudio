@@ -22,9 +22,12 @@ export function EffectsSection({ clipId }: { clipId: string }) {
     before.current = null;
   };
   const effects = effectsOf(clip);
+  const locked = useTimelineStore(s => !!s.tracks.find(t => t.id === clip.trackId)?.locked);
 
   return <>
     <PanelSection title="Effects">
+      {locked && <p className="muted">This track is locked. Unlock it to change its effects.</p>}
+      <fieldset className="plain-fieldset" disabled={locked}>
       {!effects.length && <p className="muted">No effects yet. Pick one in the Effects tab on the left.</p>}
       {effects.map(effect => {
         const preset = presetById(effect.presetId);
@@ -40,6 +43,7 @@ export function EffectsSection({ clipId }: { clipId: string }) {
           {preset?.color && <ColorPopover label="Tint" value={effect.color ?? preset.color} onChange={color => updateClipEffect(clipId, effect.id, { color })} />}
         </div>;
       })}
+      </fieldset>
     </PanelSection>
     {clip.type !== 'effect' && <PanelSection title="Motion & blur">
       <div className="preset-row"><Button onClick={() => zoomMotion(clipId, 'in')}>Slow zoom in</Button><Button onClick={() => zoomMotion(clipId, 'out')}>Slow zoom out</Button></div>

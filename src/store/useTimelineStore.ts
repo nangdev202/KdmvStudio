@@ -7,7 +7,7 @@ import type { TimelineClipState, TrackKind, ClipKeyframe, KeyframeProperty } fro
 export interface TimelineTrack { id: string; type: TrackKind; name: string; muted?: boolean; hidden?: boolean; locked?: boolean; }
 import { evaluateKeyframes } from '../types/timeline';
 import { effectsOf, newEffect } from '../utils/effects';
-import type { ClipEffectInstance, EffectPreset } from '../types/editor';
+import type { VideoEffectConfig, EffectPreset } from '../types/editor';
 import { neighbours, speedOf, trimClip as trimmed, type Edge } from '../utils/trim';
 import { shiftClip, shiftClips } from '../utils/captionEdit';
 
@@ -26,7 +26,7 @@ interface TimelineStore extends Snapshot {
   evaluateClip: (id: string, time: number) => Partial<Record<KeyframeProperty, number>>;
   previewTrim:(original:TimelineClipState,edge:Edge,time:number,sourceLength:number)=>void; commitTrim:(original:TimelineClipState,before:Snapshot)=>void; removeTransition:(transition:TransitionMeta)=>void; splitClipAtPlayhead: () => void;
   addCaptions:(captions:TimelineClipState[],from:number,to:number)=>void; editClips:(change:(clips:TimelineClipState[])=>TimelineClipState[])=>void; previewShift:(base:Snapshot,ids:ReadonlySet<string>,offset:number)=>void; commitPreview:(base:Snapshot)=>void; previewProperties:(id:string,patch:Partial<TimelineClipState>)=>void;
-  addClipEffect:(clipId:string,preset:EffectPreset)=>void; addEffectClip:(preset:EffectPreset,startTime:number)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<ClipEffectInstance>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<ClipEffectInstance>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
+  addClipEffect:(clipId:string,preset:EffectPreset)=>void; addEffectClip:(preset:EffectPreset,startTime:number)=>void; updateClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; previewClipEffect:(clipId:string,effectId:string,patch:Partial<VideoEffectConfig>)=>void; removeClipEffect:(clipId:string,effectId:string)=>void; toggleClipEffect:(clipId:string,effectId:string)=>void; keepRanges:(id:string,ranges:[number,number][])=>void; replaceSource:(id:string,src:string)=>void; zoomMotion:(id:string,direction:'in'|'out')=>void;
   clipboard: TimelineClipState|null; copySelected:()=>void; paste:()=>void; duplicateSelected:()=>void; freezeFrame:(seconds?:number)=>void;
   setTransformValue:(id:string,prop:TransformKeyframeProperty,value:number)=>void; deleteSelected: () => void;
   undo: () => void; redo: () => void; canUndo: () => boolean; canRedo: () => boolean;
@@ -52,15 +52,17 @@ function frozenTransform(clip: TimelineClipState, local: number) {
 const snapshot = (s: Snapshot): Snapshot => ({tracks:s.tracks, clips:s.clips});
 export const useTimelineStore = create<TimelineStore>((set, get) => {
   const commit = (change: (s: Snapshot) => Snapshot) => set(s => ({...change(s), past:[...s.past, snapshot(s)].slice(-50), future:[]}));
+  // a locked track refuses edits
+  const locked = (id?: string | null) => { const clip = get().clips.find(c => c.id === id); return !!clip && !!get().tracks.find(t => t.id === clip.trackId)?.locked; };
   // writes the effect list, replacing the single `effect` of older projects
-  const withEffects = (clips: TimelineClipState[], id: string, change: (effects: ClipEffectInstance[]) => ClipEffectInstance[]) =>
+  const withEffects = (clips: TimelineClipState[], id: string, change: (effects: VideoEffectConfig[]) => VideoEffectConfig[]) =>
     clips.map(c => (c.id === id ? { ...c, effect: undefined, effects: change(effectsOf(c)) } : c));
-  const patchOne = (effectId: string, patch: Partial<ClipEffectInstance>) => (effects: ClipEffectInstance[]) => effects.map(e => (e.id === effectId ? { ...e, ...patch } : e));
+  const patchOne = (effectId: string, patch: Partial<VideoEffectConfig>) => (effects: VideoEffectConfig[]) => effects.map(e => (e.id === effectId ? { ...e, ...patch } : e));
   return { tracks: initialTracks, clips: initialClips, selectedClipId:null, currentTime:0, playheadTime:0, zoom:20, beatMarkers:[], snapEnabled:true, snapGuide:null, past:[], future:[],
     selectClip: selectedClipId => set({selectedClipId}), setCurrentTime: timeSec => set({currentTime:Math.max(0,timeSec),playheadTime:Math.max(0,timeSec)}), setPlayhead: playheadTime => set({playheadTime:Math.max(0,playheadTime),currentTime:Math.max(0,playheadTime)}), setZoom: zoom => set({zoom:Math.max(8,Math.min(80,zoom))}), toggleSnap:()=>set(s=>({snapEnabled:!s.snapEnabled})), setSnapGuide:snapGuide=>set({snapGuide}), toggleTrack:(id,key)=>set(s=>({tracks:s.tracks.map(t=>t.id===id?{...t,[key]:!t[key]}:t)})), snapTime:time=>{const s=get();if(!s.snapEnabled)return time;const points=[0,s.playheadTime,...s.beatMarkers,...s.clips.flatMap(c=>[c.startTime,c.startTime+c.duration])];const near=points.find(p=>Math.abs(p-time)<8/get().zoom);return near??time},
     addTransition: transition => commit(s=>({...s,clips:s.clips.map(c=>c.id===transition.clipAId||c.id===transition.clipBId?{...c,transitions:[...(c.transitions??[]).filter(t=>!(t.clipAId===transition.clipAId&&t.clipBId===transition.clipBId)),transition]}:c)})),
     addClip: data => { const id=data.id ?? crypto.randomUUID(); commit(s => ({...s, clips:[...s.clips,{...data,id}]})); set({selectedClipId:id}); return id; },
-    moveClip: (id,startTime) => commit(s => ({...s,clips:s.clips.map(c=>c.id===id?shiftClip(c,Math.max(0,get().snapTime(startTime))-c.startTime):c)})),
+    moveClip: (id,startTime) => locked(id) ? undefined : commit(s => ({...s,clips:s.clips.map(c=>c.id===id?shiftClip(c,Math.max(0,get().snapTime(startTime))-c.startTime):c)})),
     toggleKeyframeAtPlayhead:(id,prop,value)=>commit(s=>({...s,clips:s.clips.map(c=>{if(c.id!==id)return c;const ks=c.transform.keyframes??[],time=get().currentTime-c.startTime,found=ks.find(k=>k.property===prop&&Math.abs(k.time-time)<.04);return {...c,transform:{...c.transform,keyframes:found?ks.filter(k=>k.id!==found.id):[...ks,{id:crypto.randomUUID(),property:prop,time,value}]}}})})), stepToKeyframe:(id,prop,direction)=>{const c=get().clips.find(x=>x.id===id);if(!c)return;const now=get().currentTime-c.startTime,ks=(c.transform.keyframes??[]).filter(k=>k.property===prop).sort((a,b)=>a.time-b.time),target=direction==='prev'?ks.filter(k=>k.time<now).at(-1):ks.find(k=>k.time>now);if(target)get().setCurrentTime(c.startTime+target.time)},
     updateTransform: (id, transform) => commit(s => ({...s, clips:s.clips.map(c=>c.id===id?{...c,transform:{...c.transform,...transform}}:c)})),
     updateProperties: (id, properties) => commit(s => ({...s, clips:s.clips.map(c=>c.id===id?{...c,...properties}:c)})),
@@ -77,7 +79,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
     previewTrim: (original,edge,time,sourceLength) => set(s => ({clips:s.clips.map(c=>c.id===original.id?trimmed(original,edge,time,{sourceLength,...neighbours(s.clips,original)}):c)})),
     commitTrim: (original,before) => set(s => { const now=s.clips.find(c=>c.id===original.id); return now && (now.startTime!==original.startTime||now.duration!==original.duration) ? {past:[...s.past,snapshot(before)].slice(-50),future:[]} : {}; }),
     removeTransition: transition => commit(s=>({...s,clips:s.clips.map(c=>({...c,transitions:c.transitions?.filter(t=>!(t.clipAId===transition.clipAId&&t.clipBId===transition.clipBId))}))})),
-    splitClipAtPlayhead: () => { const {playheadTime}=get(); const clip=get().clips.find(c=>c.id===get().selectedClipId); if(!clip || playheadTime<=clip.startTime || playheadTime>=clip.startTime+clip.duration)return;
+    splitClipAtPlayhead: () => { const {playheadTime}=get(); const clip=get().clips.find(c=>c.id===get().selectedClipId); if(!clip || locked(clip.id) || playheadTime<=clip.startTime || playheadTime>=clip.startTime+clip.duration)return;
       const left=trimmed(clip,'end',playheadTime); const right={...trimmed(clip,'start',playheadTime),id:crypto.randomUUID(),name:clip.type==='text'?clip.name:`${clip.name} (split)`};
       // a transition out of the original clip now leaves from the right-hand piece
       const moved=(t:TransitionMeta)=>t.clipAId===clip.id?{...t,clipAId:right.id}:t;
@@ -90,17 +92,17 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
     previewShift: (base,ids,offset) => set({clips:shiftClips(base.clips,ids,offset)}),
     commitPreview: base => set(s => s.clips.length===base.clips.length&&s.clips.every((c,i)=>c===base.clips[i]) ? {} : {past:[...s.past,snapshot(base)].slice(-50),future:[]}),
     previewProperties: (id,patch) => set(s=>({clips:s.clips.map(c=>c.id===id?{...c,...patch}:c)})),
-    addClipEffect: (clipId,preset) => { const clip=get().clips.find(c=>c.id===clipId); if(!clip||clip.type==='audio'||clip.type==='text')return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>[...effects,newEffect(preset)])})); },
-    addEffectClip: (preset,startTime) => { const id=crypto.randomUUID(), duration=3;
+    addClipEffect: (clipId,preset) => { const clip=get().clips.find(c=>c.id===clipId); if(!clip||locked(clipId)||clip.type==='audio'||clip.type==='text')return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>[...effects,newEffect(preset)])})); },
+    addEffectClip: (preset,startTime) => { if(get().tracks.find(t=>t.type==='effect')?.locked)return; const id=crypto.randomUUID(), duration=3;
       commit(s=>{const track=s.tracks.find(t=>t.type==='effect')??{id:'effect-1',type:'effect' as const,name:'Effect'};
         const start=freeStart(s.clips,track.id,Math.max(0,startTime),duration);
         return {tracks:s.tracks.includes(track)?s.tracks:[...s.tracks,track],clips:[...s.clips,{id,trackId:track.id,type:'effect',src:'',name:preset.name,startTime:start,duration,inPoint:0,outPoint:duration,transform:{x:0,y:0,scale:1,rotation:0,opacity:1},effects:[newEffect(preset)],color:'#6B3FA0'}]};});
       set({selectedClipId:id}); },
-    previewClipEffect: (clipId,effectId,patch) => set(s=>({clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})),
-    updateClipEffect: (clipId,effectId,patch) => { const effect=effectsOf(get().clips.find(c=>c.id===clipId)!).find(e=>e.id===effectId); if(!effect||Object.entries(patch).every(([k,v])=>effect[k as keyof ClipEffectInstance]===v))return; commit(s=>({...s,clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})); },
-    toggleClipEffect: (clipId,effectId) => commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>effects.map(e=>e.id===effectId?{...e,enabled:!e.enabled}:e))})),
+    previewClipEffect: (clipId,effectId,patch) => locked(clipId) ? undefined : set(s=>({clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})),
+    updateClipEffect: (clipId,effectId,patch) => { if(locked(clipId))return; const effect=effectsOf(get().clips.find(c=>c.id===clipId)!).find(e=>e.id===effectId); if(!effect||Object.entries(patch).every(([k,v])=>effect[k as keyof VideoEffectConfig]===v))return; commit(s=>({...s,clips:withEffects(s.clips,clipId,patchOne(effectId,patch))})); },
+    toggleClipEffect: (clipId,effectId) => { if (locked(clipId) || !effectsOf(get().clips.find(c=>c.id===clipId)!).some(e=>e.id===effectId)) return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>effects.map(e=>e.id===effectId?{...e,enabled:!e.enabled}:e))})); },
     // an effect clip with nothing left in it goes too
-    removeClipEffect: (clipId,effectId) => commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>effects.filter(e=>e.id!==effectId)).filter(c=>c.id!==clipId||c.type!=='effect'||c.effects!.length>0)})),
+    removeClipEffect: (clipId,effectId) => { if (locked(clipId) || !effectsOf(get().clips.find(c=>c.id===clipId)!).some(e=>e.id===effectId)) return; commit(s=>({...s,clips:withEffects(s.clips,clipId,effects=>effects.filter(e=>e.id!==effectId)).filter(c=>c.id!==clipId||c.type!=='effect'||(c.effects?.length ?? 0)>0)})); },
     // `ranges` are seconds of source after the clip's in point
     keepRanges: (id,ranges) => commit(s=>{const clip=s.clips.find(c=>c.id===id);if(!clip||!ranges.length)return s;const speed=speedOf(clip);let at=clip.startTime;
       const pieces=ranges.map(([a,b],i)=>{const duration=(b-a)/speed,inPoint=clip.inPoint+a;const piece={...clip,id:i?crypto.randomUUID():clip.id,startTime:at,duration,inPoint,outPoint:inPoint+(b-a),transitions:undefined,transform:{...clip.transform,keyframes:undefined}};at+=duration;return piece});
@@ -111,8 +113,8 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
       return {...c,transform:{...c.transform,keyframes:[...(c.transform.keyframes??[]).filter(k=>k.property!=='scale'),{id:crypto.randomUUID(),property:'scale' as const,time:0,value:from},{id:crypto.randomUUID(),property:'scale' as const,time:c.duration,value:to}]}};})})),
     clipboard: null,
     copySelected: () => set(s => ({clipboard: s.clips.find(c=>c.id===s.selectedClipId) ?? s.clipboard})),
-    paste: () => { const {clipboard,playheadTime,clips}=get(); if(!clipboard)return; get().addClip({...clipboard,id:undefined,transitions:undefined,startTime:freeStart(clips,clipboard.trackId,playheadTime,clipboard.duration)}); },
-    duplicateSelected: () => { const {clips,selectedClipId}=get(); const c=clips.find(x=>x.id===selectedClipId); if(!c)return; get().addClip({...c,id:undefined,transitions:undefined,startTime:freeStart(clips,c.trackId,c.startTime+c.duration,c.duration)}); },
+    paste: () => { const {clipboard,playheadTime,clips}=get(); if(!clipboard||get().tracks.find(t=>t.id===clipboard.trackId)?.locked)return; get().addClip({...clipboard,id:undefined,transitions:undefined,startTime:freeStart(clips,clipboard.trackId,playheadTime,clipboard.duration)}); },
+    duplicateSelected: () => { const {clips,selectedClipId}=get(); const c=clips.find(x=>x.id===selectedClipId); if(!c||locked(c.id))return; get().addClip({...c,id:undefined,transitions:undefined,startTime:freeStart(clips,c.trackId,c.startTime+c.duration,c.duration)}); },
     freezeFrame: (seconds=2) => { const {playheadTime:at,selectedClipId}=get(); const clip=get().clips.find(c=>c.id===selectedClipId);
       if(!clip||(clip.type!=='video'&&clip.type!=='overlay')||clip.freeze||at<=clip.startTime+.05||at>=clip.startTime+clip.duration-.05)return;
       const left=trimmed(clip,'end',at), rest={...trimmed(clip,'start',at),id:crypto.randomUUID()};
@@ -126,7 +128,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
       if(time<0||time>c.duration)return c;
       const others=all.filter(k=>!(k.property===prop&&Math.abs(k.time-time)<.04));
       return {...c,transform:{...c.transform,keyframes:[...others,{id:crypto.randomUUID(),property:prop,time,value}]}}; })})),
-    deleteSelected: () => { const id=get().selectedClipId; if(id)commit(s=>({...s,clips:s.clips.filter(c=>c.id!==id)})); set({selectedClipId:null}); },
+    deleteSelected: () => { const id=get().selectedClipId; if(locked(id))return; if(id)commit(s=>({...s,clips:s.clips.filter(c=>c.id!==id)})); set({selectedClipId:null}); },
     undo: () => set(s => { const previous=s.past.at(-1); return previous?{...previous,past:s.past.slice(0,-1),future:[snapshot(s),...s.future]}:s; }),
     redo: () => set(s => { const next=s.future[0]; return next?{...next,past:[...s.past,snapshot(s)],future:s.future.slice(1)}:s; }),
     canUndo: () => get().past.length>0, canRedo: () => get().future.length>0,

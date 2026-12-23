@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildExportArgs, buildFfmpegEffectFilters } from '../../electron/ffmpegExport.cjs';
-import { buildPreviewEffectStyle, EFFECT_PRESETS, effectsOf, newEffect, presetById } from './effects';
+import { buildPreviewEffectStyle, EFFECT_PRESETS, effectsOf, newEffect, presetById, sampleEffectTracks } from './effects';
 import { useTimelineStore } from '../store/useTimelineStore';
 
 const clip = (id: string, type: string, extra: any = {}): any => ({
@@ -19,7 +19,7 @@ describe('effects', () => {
       const preview = buildPreviewEffectStyle([effect], 0.1);
       expect(preview.x || preview.y || preview.scale !== 1 || preview.filter || preview.overlays.length, preset.id).toBeTruthy();
       const made = buildFfmpegEffectFilters([effect]);
-      expect(made.filters.length + made.x.length, preset.id).toBeGreaterThan(0);
+      expect(made.filters.length + made.zoom.length + made.x.length, preset.id).toBeGreaterThan(0);
     }
   });
   it('reads the single effect of older projects', () => {
@@ -73,5 +73,40 @@ describe('effect history', () => {
     expect(useTimelineStore.getState().tracks).toHaveLength(2);
     useTimelineStore.getState().removeClipEffect(made.id, made.effects![0].id);
     expect(useTimelineStore.getState().clips).toHaveLength(0);
+  });
+});
+
+describe('effect track', () => {
+  const effectClip = (extra: any = {}) => clip('fx', 'effect', { startTime: 1, duration: 2, effects: [newEffect(presetById('invert')!, 'e')], ...extra });
+  const exported = (track: object, subtitles?: string) => {
+    const { args } = buildExportArgs({ project: { clips: [clip('a', 'video'), effectClip()], tracks: [{ id: 'effect-1', ...track }] }, output: 'out.mp4', hasAudio: () => false, subtitles });
+    return args[args.indexOf('-filter_complex') + 1];
+  };
+  it('draws captions before the effects, so they are changed too', () => {
+    const text = exported({}, 'captions.ass');
+    expect(text.indexOf('ass=captions.ass')).toBeLessThan(text.indexOf('lutrgb'));
+    expect(text).toContain("enable='between(t,1,3)'");
+  });
+  it('is off when its track is muted or hidden, and still renders when locked', () => {
+    expect(exported({ muted: true })).not.toContain('lutrgb');
+    expect(exported({ hidden: true })).not.toContain('lutrgb');
+    expect(exported({ locked: true })).toContain('lutrgb');
+  });
+  it('samples the preview the same way', () => {
+    const shake = effectClip({ id: 'two', effects: [newEffect(presetById('zoom-pulse')!, 'z')] });
+    const both = sampleEffectTracks([effectClip(), shake], [], 1.5)!;
+    expect(both.filter).toBe('invert(1)');
+    expect(both.scale).toBeGreaterThan(1);
+    expect(sampleEffectTracks([effectClip()], [], 3)).toBeUndefined();
+    expect(sampleEffectTracks([effectClip()], [{ id: 'effect-1', muted: true }], 1.5)).toBeUndefined();
+  });
+  it('refuses edits while locked', () => {
+    useTimelineStore.setState({ tracks: [{ id: 'effect-1', type: 'effect', name: 'Effect', locked: true }], clips: [effectClip()], past: [], selectedClipId: 'fx' });
+    const store = useTimelineStore.getState();
+    store.toggleClipEffect('fx', 'e'); store.removeClipEffect('fx', 'e'); store.addClipEffect('fx', presetById('grain')!);
+    store.previewClipEffect('fx', 'e', { intensity: 1 }); store.updateClipEffect('fx', 'e', { intensity: 1 });
+    store.addEffectClip(presetById('grain')!, 0); store.moveClip('fx', 9); store.duplicateSelected(); store.deleteSelected();
+    expect(useTimelineStore.getState().clips).toEqual([effectClip()]);
+    expect(useTimelineStore.getState().past).toHaveLength(0);
   });
 });
