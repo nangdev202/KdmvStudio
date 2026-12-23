@@ -1,6 +1,6 @@
 import type { TextStyle } from './editor';
 import type { TimelineClipState } from './editor';
-export type TimelineClip = TimelineClipState;
+export type TimelineClip = TimelineClipState & { groupId?:string };
 export interface AutoDuckingSettings { enabled:boolean; duckDb:number; attackMs:number; releaseMs:number; targetRole:'music'; }
 export interface ProjectState { tracks:any[]; clips:TimelineClipState[]; autoDucking?:AutoDuckingSettings; }
 export type CaptionFontFamily='Kantumruy Pro'|'Khmer OS Siemreap'|'Khmer OS Muol Light'|'Noto Sans Khmer'|'Battambang'|'Inter'|'Montserrat'|'Bebas Neue';
