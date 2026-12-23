@@ -1,4 +1,7 @@
 import type { TextStyle } from './editor';
+import type { TimelineClipState } from './editor';
+export type TimelineClip = TimelineClipState;
+export interface ProjectState { tracks:any[]; clips:TimelineClipState[]; }
 export type CaptionFontFamily='Kantumruy Pro'|'Khmer OS Siemreap'|'Khmer OS Muol Light'|'Noto Sans Khmer'|'Battambang'|'Inter'|'Montserrat'|'Bebas Neue';
 export type TextAnimationName='none'|'fade'|'pop'|'slide-up'|'bounce';
 export type TextAnimationPreset=TextAnimationName;

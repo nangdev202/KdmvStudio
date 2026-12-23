@@ -32,9 +32,10 @@ function apply(project: SavedProject) {
   const tracks = project.tracks?.length ? project.tracks : defaultTracks;
   useTimelineStore.setState({
     // projects saved before the effect track get one
-    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [], customEffectPresets: readPresets(project.customEffectPresets), customCaptionPresets: project.customCaptionPresets ?? [],
+    tracks: tracks.some(t => t.type === 'effect') ? tracks : [...tracks, ...defaultTracks.filter(t => t.type === 'effect')], clips: project.clips, beatMarkers: project.beatMarkers ?? [], customEffectPresets: readPresets(project.customEffectPresets),
     past: [], future: [], selectedClipId: null, currentTime: 0, playheadTime: 0,
   });
+  useTimelineStore.getState().hydrateCustomCaptionPresets(project.customCaptionPresets);
   // Projects saved without a media list still get their files back from the clips.
   const media = project.media ?? [...new Map(project.clips.filter(c => isLocalPath(c.src) && mediaKind(c.src))
     .map(c => [c.src, { id: crypto.randomUUID(), path: c.src, name: c.name, kind: mediaKind(c.src)!, duration: c.outPoint }])).values()];
