@@ -26,6 +26,10 @@ function frameSize(resolution = '1080p', aspectRatio = '16:9') {
 }
 
 const speedOf = c => Math.max(0.1, Math.min(10, c.speed ?? c.speedConfig?.speed ?? 1));
+function buildAudioDuckingChain({ amount = 60, attackMs = 20, releaseMs = 300 } = {}) {
+  const threshold = Math.max(0.01, Math.min(1, 1 - amount / 100));
+  return `[music]sidechaincompress=threshold=${num(threshold)}:ratio=10:attack=${Math.max(1, attackMs) / 1000}:release=${Math.max(1, releaseMs) / 1000}:makeup=1[ducked_music]`;
+}
 
 function atempo(speed) {
   const steps = [];
@@ -374,4 +378,4 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
   };
 }
 
-module.exports = { exportTimeline, buildExportArgs, buildFfmpegEffectFilters, frameSize, unsupported };
+module.exports = { exportTimeline, buildExportArgs, buildFfmpegEffectFilters, buildAudioDuckingChain, frameSize, unsupported };

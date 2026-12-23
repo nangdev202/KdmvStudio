@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os';
 import type { ProjectState } from "../src/types/projectFile";
+import { sidechainDuckingFilter, type DuckingConfig } from '../src/utils/audioDucking';
+export function buildAudioDuckingChain(config?:Partial<DuckingConfig>) { return `[music]${sidechainDuckingFilter(config)}[ducked_music]`; }
 export const DEFAULT_FONT_CANDIDATES: Record<string,string[]> = {
   'Kantumruy Pro':['KantumruyPro-Regular.ttf','Kantumruy Pro.ttf'], 'Khmer OS Siemreap':['KhmerOSSiemreap.ttf','Khmer OS Siemreap.ttf'],
   'Khmer OS Muol Light':['KhmerOSMuolLight.ttf','Khmer OS Muol Light.ttf'], 'Noto Sans Khmer':['NotoSansKhmer-Regular.ttf','Noto Sans Khmer.ttf'],
