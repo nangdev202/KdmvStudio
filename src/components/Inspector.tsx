@@ -12,6 +12,7 @@ import { ProxyPanel } from './ProxyPanel';
 import { AudioPanel } from './AudioPanel';
 import { TextPanel } from './TextPanel';
 import { AdjustmentPanel } from './AdjustmentPanel';
+import { AutoDuckingSection } from './inspector/AutoDuckingSection';
 
 type Tab = 'Video' | 'Text' | 'Audio' | 'Speed' | 'Effect';
 type TransformKey = 'x' | 'y' | 'scale' | 'rotation' | 'opacity';
@@ -40,7 +41,7 @@ export function Inspector() {
     </>}
     {tab === 'Effect' && <EffectsSection clipId={clip.id} />}
     {tab === 'Text' && <TextPanel clipId={clip.id} />}
-    {tab === 'Audio' && <><AudioPanel clipId={clip.id} /><SmartTools clipId={clip.id} /></>}
+    {tab === 'Audio' && <><AudioPanel clipId={clip.id} /><AutoDuckingSection clipId={clip.id} /><SmartTools clipId={clip.id} /></>}
     {tab === 'Speed' && <SpeedCurveEditor clipId={clip.id} />}
   </aside>;
 }

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { TransformKeyframeProperty, TransformKeyframe } from '../types/timeline';
-import type { SpeedCurveConfig } from '../types/timeline';
+import type { SpeedCurveConfig, AutoDuckingSettings } from '../types/timeline';
 import type { TransitionMeta } from '../types/editor';
 import type { TimelineClipState, TrackKind, ClipKeyframe, KeyframeProperty } from '../types/editor';
 
@@ -15,6 +15,7 @@ import { shiftClip, shiftClips } from '../utils/captionEdit';
 
 interface Snapshot { tracks: TimelineTrack[]; clips: TimelineClipState[]; }
 interface TimelineStore extends Snapshot {
+  autoDucking:AutoDuckingSettings; setAutoDucking:(patch:Partial<AutoDuckingSettings>,commitHistory?:boolean)=>void; setClipAudioRole:(clipId:string,role:'dialogue'|'music'|'sfx')=>void;
   selectedClipId: string | null; currentTime: number; playheadTime: number; zoom: number; beatMarkers: number[]; snapEnabled: boolean; snapGuide: number|null; past: Snapshot[]; future: Snapshot[];
   selectClip: (id: string | null) => void; setCurrentTime:(timeSec:number)=>void; setPlayhead: (time: number) => void; setZoom: (zoom: number) => void;
   addTransition:(transition:TransitionMeta)=>void; toggleSnap:()=>void; setSnapGuide:(time:number|null)=>void; toggleTrack:(id:string,key:'muted'|'hidden'|'locked')=>void; snapTime:(time:number)=>number;
@@ -65,7 +66,7 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
   const withEffects = (clips: TimelineClipState[], id: string, change: (effects: VideoEffectConfig[]) => VideoEffectConfig[]) =>
     clips.map(c => (c.id === id ? { ...c, effect: undefined, effects: change(effectsOf(c)) } : c));
   const patchOne = (effectId: string, patch: Partial<VideoEffectConfig>) => (effects: VideoEffectConfig[]) => effects.map(e => (e.id === effectId ? { ...e, ...patch } : e));
-  return { tracks: initialTracks, clips: initialClips, selectedClipId:null, currentTime:0, playheadTime:0, zoom:20, beatMarkers:[], snapEnabled:true, snapGuide:null, past:[], future:[],
+  return { autoDucking:{enabled:false,duckDb:12,attackMs:25,releaseMs:350,targetRole:'music'}, tracks: initialTracks, clips: initialClips, selectedClipId:null, currentTime:0, playheadTime:0, zoom:20, beatMarkers:[], snapEnabled:true, snapGuide:null, past:[], future:[],
     selectClip: selectedClipId => set({selectedClipId}), setCurrentTime: timeSec => set({currentTime:Math.max(0,timeSec),playheadTime:Math.max(0,timeSec)}), setPlayhead: playheadTime => set({playheadTime:Math.max(0,playheadTime),currentTime:Math.max(0,playheadTime)}), setZoom: zoom => set({zoom:Math.max(8,Math.min(80,zoom))}), toggleSnap:()=>set(s=>({snapEnabled:!s.snapEnabled})), setSnapGuide:snapGuide=>set({snapGuide}), toggleTrack:(id,key)=>set(s=>({tracks:s.tracks.map(t=>t.id===id?{...t,[key]:!t[key]}:t)})), snapTime:time=>{const s=get();if(!s.snapEnabled)return time;const points=[0,s.playheadTime,...s.beatMarkers,...s.clips.flatMap(c=>[c.startTime,c.startTime+c.duration])];const near=points.find(p=>Math.abs(p-time)<8/get().zoom);return near??time},
     addTransition: transition => commit(s=>({...s,clips:s.clips.map(c=>c.id===transition.clipAId||c.id===transition.clipBId?{...c,transitions:[...(c.transitions??[]).filter(t=>!(t.clipAId===transition.clipAId&&t.clipBId===transition.clipBId)),transition]}:c)})),
     addClip: data => { const id=data.id ?? crypto.randomUUID(); commit(s => ({...s, clips:[...s.clips,{...data,id}]})); set({selectedClipId:id}); return id; },
@@ -105,6 +106,8 @@ export const useTimelineStore = create<TimelineStore>((set, get) => {
         const start=freeStart(s.clips,track.id,Math.max(0,startTime),duration);
         return {tracks:s.tracks.includes(track)?s.tracks:[...s.tracks,track],clips:[...s.clips,{id,trackId:track.id,type:'effect',src:'',name:preset.name,startTime:start,duration,inPoint:0,outPoint:duration,transform:{x:0,y:0,scale:1,rotation:0,opacity:1},effects:effectsFrom(preset),color:'#6B3FA0'}]};});
       set({selectedClipId:id}); },
+    setAutoDucking: (patch, commitHistory=true) => { const next={...get().autoDucking,...patch}; if(!commitHistory)return set({autoDucking:next}); set(s=>({...s,autoDucking:next,past:[...s.past,snapshot(s)].slice(-50),future:[]})); },
+    setClipAudioRole: (clipId,role) => commit(s=>({...s,clips:s.clips.map(c=>c.id===clipId?({...c,audioRole:role} as any):c)})),
     customEffectPresets: [], customCaptionPresets: [], hydrateCustomCaptionPresets: presets => set({ customCaptionPresets: Array.isArray(presets) ? presets : [] }),
     saveCustomCaptionPreset: (name, sourceClipId) => { const c=get().clips.find(x=>x.id===sourceClipId); if(!c||c.type!=='text'||!name.trim())return; const now=new Date().toISOString(); const s:any=c.textStyle??{}; set(x=>({customCaptionPresets:[...x.customCaptionPresets,{id:crypto.randomUUID(),name:name.trim(),createdAt:now,updatedAt:now,badgeHex:s.color??'#00C4CC',yOffsetPx:c.transform.y,style:{fontFamily:s.fontFamily??'Kantumruy Pro',fontSize:s.fontSize??42,color:s.color??'#F4F4F6',strokeColor:s.strokeColor??'#0F0F12',strokeWidth:s.stroke??2,inAnim:'fade',outAnim:'fade',loopAnim:'none',animDurationSec:.2,karaokeHighlight:!!s.karaokeHighlight},karaokeHighlightColor:s.secondaryColor}] } as any)); },
     renameCustomCaptionPreset: (id,name) => { if(name.trim())set(s=>({customCaptionPresets:s.customCaptionPresets.map(p=>p.id===id?{...p,name:name.trim(),updatedAt:new Date().toISOString()}:p)})); },
