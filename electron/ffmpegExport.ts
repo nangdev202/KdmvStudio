@@ -1,6 +1,14 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os';
 import type { ProjectState } from "../src/types/projectFile";
-export const CAPTION_FONT_SEARCH_PATHS = ['/Library/Fonts', '/System/Library/Fonts', '/usr/share/fonts', '/usr/local/share/fonts', 'Noto Sans Khmer', 'Battambang', 'Khmer OS Muol Light'];
+export const DEFAULT_FONT_CANDIDATES: Record<string,string[]> = {
+  'Kantumruy Pro':['KantumruyPro-Regular.ttf','Kantumruy Pro.ttf'], 'Khmer OS Siemreap':['KhmerOSSiemreap.ttf','Khmer OS Siemreap.ttf'],
+  'Khmer OS Muol Light':['KhmerOSMuolLight.ttf','Khmer OS Muol Light.ttf'], 'Noto Sans Khmer':['NotoSansKhmer-Regular.ttf','Noto Sans Khmer.ttf'],
+  Battambang:['Battambang-Regular.ttf','Battambang.ttf'], Montserrat:['Montserrat-Regular.ttf','Montserrat.ttf'], 'Bebas Neue':['BebasNeue-Regular.ttf','Bebas Neue.ttf'], Inter:['Inter-Regular.ttf','Inter.ttf'],
+};
+export const CAPTION_FONT_SEARCH_PATHS = ['/Library/Fonts','/System/Library/Fonts','/usr/share/fonts','/usr/local/share/fonts','C:\\Windows\\Fonts',path.join(os.homedir(),'Library/Fonts'),path.join(os.homedir(),'AppData/Local/Microsoft/Windows/Fonts'),path.join(process.cwd(),'assets/fonts')];
+const norm=(s:string)=>s.toLowerCase().replace(/[\s_-]+/g,'');
+export function resolveCaptionFonts(fontFamily:string|undefined, extraDirs:string[]=[]){const wanted=norm(fontFamily??'Kantumruy Pro');const names=Object.entries(DEFAULT_FONT_CANDIDATES).find(([k])=>norm(k)===wanted)?.[1]??DEFAULT_FONT_CANDIDATES['Kantumruy Pro'];const dirs=[...CAPTION_FONT_SEARCH_PATHS,...extraDirs];for(const dir of dirs){if(!fs.existsSync(dir))continue;const files=fs.readdirSync(dir);if(files.some(f=>names.some(n=>norm(f)===norm(n))))return dir;}if(wanted!==norm('Kantumruy Pro'))console.warn(`[captions] Font "${fontFamily}" not found; falling back to Kantumruy Pro.`);return resolveCaptionFonts('Kantumruy Pro',extraDirs)||undefined;}
 export interface ExportProgress { percent:number; frame:number; fps:number; outTimeSec:number }
 export interface ExportInput { project:ProjectState; output:string; width?:number; height?:number; ffmpeg?:string; signal?:AbortSignal; onProgress?:(p:ExportProgress)=>void }
 const esc=(v:string)=>v.replace(/\\/g,"\\\\").replace(/:/g,"\\:").replace(/'/g,"\\'").replace(/%/g,"\\%");

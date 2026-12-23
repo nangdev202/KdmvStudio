@@ -337,7 +337,11 @@ function exportTimeline({ project, output, options = {}, subtitles }, onProgress
     const partial = `${output}.part.mp4`;
     try {
       if (subtitles) fs.writeFileSync(path.join(work, 'captions.ass'), subtitles, 'utf8');
-      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass' });
+      const bundledFonts = path.join(process.cwd(), 'assets', 'fonts');
+      const fontDirs = [bundledFonts, '/Library/Fonts', '/System/Library/Fonts', '/usr/share/fonts', '/usr/local/share/fonts', 'C:\\Windows\\Fonts'].filter(fs.existsSync);
+      const fontsdir = fontDirs[0];
+      if (!fontsdir) console.warn('[captions] No font directory found; libass will use its fallback font.');
+      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && `captions.ass${fontsdir ? `:fontsdir='${fontsdir.replace(/\\/g, '\\\\').replace(/:/g, '\\:')}'` : ''}` });
       await new Promise((resolve, reject) => {
         child = spawn(ffmpeg, args, { cwd: work });
         let buffer = '';
