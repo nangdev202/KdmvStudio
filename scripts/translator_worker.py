@@ -989,6 +989,36 @@ def voice_reference(slot: str, profile: dict[str, Any], opts: dict[str, Any], vo
     return str(sample)
 
 
+def cached_tts(
+    text: str,
+    provider: str,
+    voice: str,
+    base_speed: float,
+    cache_dir: Path,
+    voxcpm_opts: Optional[dict[str, Any]] = None,
+    pitch: str = "+0Hz",
+) -> tuple[Path, bool]:
+    """A line that was already spoken with the same words and voice is not generated again."""
+    opts = dict(voxcpm_opts or {}) if provider == "voxcpm2" else {}
+    ref = Path(str(opts.get("refWav") or ""))
+    if ref.is_file():
+        opts["refStamp"] = [ref.stat().st_size, int(ref.stat().st_mtime)]
+    opts.pop("device", None)
+    # VoxCPM2 speed is applied afterwards by FFmpeg, so it does not change what is generated
+    spoken_speed = 1.0 if provider == "voxcpm2" else base_speed
+    key = hashlib.sha1(
+        json.dumps([text.strip(), provider, voice, spoken_speed, pitch, opts], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    done = cache_dir / f"{key}.{'wav' if provider == 'voxcpm2' else 'mp3'}"
+    if done.is_file() and done.stat().st_size > 0:
+        return done, True
+    # written under another name first, so a cancelled job never leaves half a line in the cache
+    part = done.with_name(f"{key}.{os.getpid()}.{threading.get_ident()}.part{done.suffix}")
+    made = synthesize_khmer_tts(text, provider, voice, base_speed, part, voxcpm_opts=voxcpm_opts, pitch=pitch)
+    os.replace(made, done)
+    return done, False
+
+
 def synthesize_and_fit_segment(
     seg: dict[str, Any],
     provider: str,
@@ -1004,7 +1034,6 @@ def synthesize_and_fit_segment(
     if not text:
         raise ValueError(f"Segment #{idx} has empty Khmer text.")
 
-    raw_target = work_dir / f"seg_{idx:04d}_{int(time.time() * 1000)}_raw.{'wav' if provider == 'voxcpm2' else 'mp3'}"
     fitted_wav = work_dir / f"seg_{idx:04d}_{int(time.time() * 1000)}_fit.wav"
 
     pitch = "+0Hz"
@@ -1016,7 +1045,7 @@ def synthesize_and_fit_segment(
         ref = voice_reference(slot, profile, voxcpm_opts or {}, work_dir.parent / "voices")
         voxcpm_opts = {**(voxcpm_opts or {}), "refWav": ref, "stylePrompt": ""}
 
-    raw_audio = synthesize_khmer_tts(text, provider, voice, base_speed, raw_target, voxcpm_opts=voxcpm_opts, pitch=pitch)
+    raw_audio, reused = cached_tts(text, provider, voice, base_speed, work_dir.parent / "cache", voxcpm_opts, pitch)
     raw_dur = probe_audio_duration(str(raw_audio), ffmpeg_bin)
     slot_dur = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
     # For local VoxCPM2, combine user base_speed with automatic slot fit speed
@@ -1034,6 +1063,7 @@ def synthesize_and_fit_segment(
         )
         return {
             "index": idx,
+            "reused": reused,
             "status": status,
             "audioPath": str(fitted_wav),
             "audioDurationSec": round(final_dur, 3),
@@ -1042,6 +1072,7 @@ def synthesize_and_fit_segment(
 
     return {
         "index": idx,
+        "reused": reused,
         "status": status,
         "audioPath": str(raw_audio),
         "audioDurationSec": round(raw_dur, 3),
@@ -1115,6 +1146,7 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
     )
     if provider == "gtts" and any(s.get("speaker") for s in segments):
         emit_log("WARN", "gTTS has only one voice. Choose VoxCPM2 or Edge TTS to hear male and female voices.")
+    reused_count = 0
     ok_count = 0
     overflow_count = 0
     error_count = 0
@@ -1162,6 +1194,7 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
                 }
             )
         else:
+            reused_count += int(bool(res.get("reused")))
             if res["status"] == "overflow":
                 overflow_count += 1
                 slot = max(0.2, float(seg["endSec"]) - float(seg["startSec"]))
@@ -1178,6 +1211,8 @@ def action_dub_all(payload: dict[str, Any]) -> dict[str, Any]:
             f"Synthesized Khmer voice {done_count}/{total}…",
         )
 
+    if reused_count:
+        emit_log("INFO", f"Reused {reused_count} line(s) generated before.")
     emit_progress(100, f"TTS done: {ok_count} OK, {overflow_count} overflow, {error_count} error")
     emit_log(
         "SUCCESS" if error_count == 0 and overflow_count == 0 else "WARN",

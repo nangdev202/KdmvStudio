@@ -50,6 +50,8 @@ export interface TranslatorSettings {
   musicVolume?: number;
   /** A recording to clone for a voice profile, instead of the built-in one. */
   voiceRefs?: Partial<Record<import('../utils/voiceProfiles').VoiceSlot, string>>;
+  /** The user's own name and sound for a voice profile. */
+  voiceProfiles?: import('../utils/voiceProfiles').ProfileChanges;
   muteOriginalAudio: boolean;
   burnSubtitles: boolean;
   voxcpmModelPath: string;

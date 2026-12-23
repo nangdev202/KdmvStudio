@@ -42,7 +42,8 @@ import type { PipelineCue, PipelineStage } from '../types/autoPipeline';
 import type { TtsProviderId } from '../types/audioGen';
 import { keepVoices } from '../utils/keepVoices';
 import { onlinePatch, onlineRequest } from '../utils/onlineVoice';
-import { slotVoices, VOICE_SLOTS, type VoiceSlot } from '../utils/voiceProfiles';
+import { profileOf, slotVoices, VOICE_SLOTS, type VoiceSlot } from '../utils/voiceProfiles';
+import { VoiceProfilesEditor } from './VoiceProfilesEditor';
 
 const onlineStop = { current: false, id: '' };
 
@@ -95,7 +96,7 @@ function voxcpmPayloadFields(settings: ReturnType<typeof useTranslatorStore.getS
   // Quality options live in Settings → Voice.
   const { cfgValue, normalize, denoise, retryBadcase } = useAiStore.getState().settings.voxcpm;
   return {
-    voices: slotVoices('voxcpm2', settings.voiceRefs),
+    voices: slotVoices('voxcpm2', settings.voiceRefs, settings.voiceProfiles),
     voxcpmCfg: cfgValue,
     voxcpmNormalize: normalize,
     voxcpmDenoise: denoise,
@@ -510,7 +511,7 @@ export function TranslatorSidebar() {
       voice: settings.khmerVoice,
       baseSpeed: settings.speechSpeed,
       ...voxcpmPayloadFields(settings),
-      voices: slotVoices(settings.ttsProvider, settings.voiceRefs),
+      voices: slotVoices(settings.ttsProvider, settings.voiceRefs, settings.voiceProfiles),
     });
     const run = (request: Record<string, unknown>) => window.kdmv!.translatorRun<{ canceled?: boolean }>('dub_all', request);
     if (settings.ttsProvider === 'voxcpm2_remote') return dubOnline(targets);
@@ -532,7 +533,7 @@ export function TranslatorSidebar() {
       if (provider === 'edge_tts') {
         appendLog('WARN', `VoxCPM2 failed for ${segments.length} line(s). Using Edge TTS (online fallback is on).`);
         const voice = settings.khmerVoice === 'voxcpm2-female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
-        request = { segments, provider: 'edge_tts', voice, voices: slotVoices('edge_tts'), baseSpeed: settings.speechSpeed };
+        request = { segments, provider: 'edge_tts', voice, voices: slotVoices('edge_tts', {}, settings.voiceProfiles), baseSpeed: settings.speechSpeed };
       }
       canceled = Boolean((await run(request))?.canceled);
       const now = new Map(useTranslatorStore.getState().segments.map((s) => [String(s.index), s.status.toLowerCase()]));
@@ -1204,22 +1205,7 @@ export function TranslatorSidebar() {
                 {busyAction === 'detect_voices' ? <Loader2 size={14} className="spin" /> : <Mic size={14} />}
                 {tr("Match male / female voices to the original")}
               </button>
-              {settings.ttsProvider.startsWith('voxcpm2') && VOICE_SLOTS.map((slot) => (
-                <label className="vts-field" key={slot.id}>
-                  <span>{tr(slot.label)}</span>
-                  <div className="vts-secret-row">
-                    <input type="text" readOnly placeholder={tr("Built-in voice")} value={settings.voiceRefs?.[slot.id] ?? ''} />
-                    <button type="button" className="vts-ghost-sm" disabled={isBusy} onClick={async () => {
-                      const picked = await window.kdmv?.translatorPickAudio();
-                      if (picked) patchSettings({ voiceRefs: { ...settings.voiceRefs, [slot.id]: picked } });
-                    }}>{tr("Browse")}</button>
-                    {settings.voiceRefs?.[slot.id] && (
-                      <button type="button" className="vts-ghost-sm" disabled={isBusy} title={tr("Clear reference audio")}
-                        onClick={() => patchSettings({ voiceRefs: { ...settings.voiceRefs, [slot.id]: '' } })}>×</button>
-                    )}
-                  </div>
-                </label>
-              ))}
+              {settings.ttsProvider !== 'gtts' && <VoiceProfilesEditor disabled={isBusy} />}
               <button
                 className="vts-btn-primary"
                 onClick={() => void handleDubSegments(segments, 'Generating Khmer voice…')}
@@ -1406,7 +1392,7 @@ export function TranslatorSegmentsInspector() {
         voice: settings.khmerVoice,
         baseSpeed: settings.speechSpeed,
         ...voxcpmPayloadFields(settings),
-        voices: slotVoices(settings.ttsProvider, settings.voiceRefs),
+        voices: slotVoices(settings.ttsProvider, settings.voiceRefs, settings.voiceProfiles),
       });
       if (res?.audioPath) {
         updateSegmentDub(seg.index, {
@@ -1534,7 +1520,7 @@ export function TranslatorSegmentsInspector() {
                     onChange={(e) => useTranslatorStore.getState().setSpeaker(seg.index, (e.target.value || undefined) as VoiceSlot | undefined)}
                   >
                     <option value="">{tr("Default voice")}</option>
-                    {VOICE_SLOTS.map((slot) => <option key={slot.id} value={slot.id}>{tr(slot.label)}</option>)}
+                    {VOICE_SLOTS.map((slot) => <option key={slot.id} value={slot.id}>{tr(profileOf(slot.id, settings.voiceProfiles).label)}</option>)}
                   </select>
                   {seg.appliedSpeed && seg.appliedSpeed > 1.01 && (
                     <span className="vts-speed-note">{seg.appliedSpeed.toFixed(2)}×</span>

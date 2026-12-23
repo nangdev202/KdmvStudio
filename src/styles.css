@@ -2833,3 +2833,17 @@ html[lang=km] .ed-tr-inspector .vts-chip{padding:0 7px;font-size:10.5px}
 .timeline-toolbar .zoom-span { height: 28px; flex-shrink: 0; background: transparent; color: var(--text-muted); border: 1px solid var(--border-subtle); border-radius: 6px; font: inherit; font-size: 11px; }
 .timeline-toolbar .zoom-span option { color: #000; }
 .timeline-tools input[type='range'] { width: 150px; }
+
+/* the toolbar scrolls sideways on narrow windows; zoom stays in reach */
+.timeline-toolbar .zoom-group { position: sticky; right: 0; z-index: 2; display: flex; align-items: center; gap: 3px; flex-shrink: 0; margin-left: auto; padding-left: 8px; background: var(--bg-panel); }
+.timeline-toolbar .zoom-group input[type='range'] { width: 110px; }
+
+.timeline-overview { position: relative; height: 18px; flex-shrink: 0; margin: 2px 0; background: rgba(255,255,255,.04); cursor: pointer; overflow: hidden; touch-action: none; }
+.timeline-overview i { position: absolute; top: 5px; height: 8px; min-width: 1px; background: #6b7a99; }
+.timeline-overview .overview-view { position: absolute; top: 0; bottom: 0; min-width: 4px; border: 1px solid var(--accent); background: rgba(0,196,204,.14); border-radius: 3px; }
+.timeline-overview .overview-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; }
+.track-labels-head button { margin-left: auto; background: transparent; border: 0; color: inherit; padding: 2px; border-radius: 4px; cursor: pointer; }
+.track-labels-head button.active-tool { color: var(--accent); }
+.timeline .track-labels-head { display: flex; align-items: center; gap: 4px; }
+
+.vp-editor { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px; min-width: 0; border: 1px solid var(--border-subtle); border-radius: 8px; }

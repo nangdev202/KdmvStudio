@@ -34,6 +34,7 @@ import {
   Unlink2,
   Volume2,
   VolumeX,
+  Rows3,
   ZoomIn,
   ZoomOut,
   Copy,
@@ -65,6 +66,8 @@ import { TransitionPanel } from './TransitionPanel';
 import { CaptionsModal } from './CaptionsModal';
 import { AudioGenerateModal } from './AudioGenerateModal';
 import { sliderToZoom, zoomForSpan, zoomToSlider } from '../utils/timelineZoom';
+import { clipsInView, tracksToShow, viewPage } from '../utils/timelineView';
+import { TimelineOverview } from './timeline/TimelineOverview';
 import { TranslatorSegmentsInspector, TranslatorSidebar } from './TranslatorPanel';
 import { Button } from './ui/Button';
 import { useEditorStore } from '../store/editorStore';
@@ -272,7 +275,30 @@ export function Editor() {
   const px = (seconds: number) => seconds * timeline.zoom;
   // ruler labels stay far enough apart to read at any zoom
   const tickStep = [1, 2, 5, 10, 15, 30, 60, 120, 300].find((s) => px(s) >= 70) ?? 600;
-  const rowsHeight = timeline.tracks.length * TRACK_HEIGHT;
+  const [hideEmpty, setHideEmpty] = useState(() => localStorage.getItem('kdmv-hide-empty-tracks') === '1');
+  const tracksShown = tracksToShow(timeline.tracks, timeline.clips, hideEmpty);
+  const rowsHeight = tracksShown.length * TRACK_HEIGHT;
+
+  // a long video has hundreds of clips: only those around the view are drawn
+  const [view, setView] = useState({ page: 0, width: 1600 });
+  useEffect(() => {
+    const el = tracksScroll.current;
+    if (!el) return;
+    const read = () => {
+      const next = { page: viewPage(el.scrollLeft, el.clientWidth), width: el.clientWidth || 1600 };
+      setView((old) => (old.page === next.page && old.width === next.width ? old : next));
+    };
+    read();
+    el.addEventListener('scroll', read);
+    const watch = new ResizeObserver(read);
+    watch.observe(el);
+    return () => {
+      el.removeEventListener('scroll', read);
+      watch.disconnect();
+    };
+  }, [timeline.zoom]);
+  const kept = new Set([...timeline.selection, ...(timeline.selectedClipId ? [timeline.selectedClipId] : [])]);
+  const drawn = clipsInView(timeline.clips.filter((c) => !c.compound), view.page, view.width, timeline.zoom, kept);
 
   // Ctrl+wheel zooms around the pointer; a native listener, because React's cannot prevent the page zoom
   useEffect(() => {
@@ -929,7 +955,8 @@ export function Editor() {
             <button className="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => setShowShortcuts(true)}>
               <Keyboard size={16} />
             </button>
-            <select className="zoom-span" title={tr('Timeline zoom')} aria-label={tr('Timeline zoom')} value="" onChange={(e) => showSpan(Number(e.target.value))}>
+            <span className="zoom-group">
+              <select className="zoom-span" title={tr('Timeline zoom')} aria-label={tr('Timeline zoom')} value="" onChange={(e) => showSpan(Number(e.target.value))}>
               <option value="" disabled>{tr('View')}</option>
               <option value="10">10s</option>
               <option value="30">30s</option>
@@ -944,13 +971,28 @@ export function Editor() {
             <button className="icon-btn" title="Zoom in (+)" aria-label="Zoom in" onClick={() => zoomAround(timeline.zoom * 1.5)}>
               <ZoomIn size={16} />
             </button>
+            </span>
           </div>
         </div>
 
+        <TimelineOverview scroller={tracksScroll} total={total} />
         <div className="timeline-body">
           <div className="track-labels" ref={trackLabels} onWheel={(e) => tracksScroll.current?.scrollBy({ top: e.deltaY })}>
-            <div className="track-labels-head">{tr('Tracks')}</div>
-            {timeline.tracks.map((t) => (
+            <div className="track-labels-head">
+              {tr('Tracks')}
+              <button
+                className={hideEmpty ? 'active-tool' : ''}
+                title={hideEmpty ? 'Show empty tracks' : 'Hide empty tracks'}
+                aria-pressed={hideEmpty}
+                onClick={() => {
+                  localStorage.setItem('kdmv-hide-empty-tracks', hideEmpty ? '0' : '1');
+                  setHideEmpty(!hideEmpty);
+                }}
+              >
+                <Rows3 size={13} />
+              </button>
+            </div>
+            {tracksShown.map((t) => (
               <div className={`track-label kind-${t.type}`} key={t.id}>
                 <span title={t.name}>{t.name}</span>
                 <button title={t.muted ? 'Unmute' : 'Mute'} className={t.muted ? 'active-tool' : ''} aria-pressed={!!t.muted} onClick={() => timeline.toggleTrack(t.id, 'muted')}>
@@ -985,7 +1027,7 @@ export function Editor() {
                 </span>
               ))}
             </div>
-            {timeline.tracks.map((track) => (
+            {tracksShown.map((track) => (
               <div
                 className="track"
                 style={{ width: px(total) }}
@@ -997,8 +1039,8 @@ export function Editor() {
                 }}
                 onDrop={(e) => handleDrop(e, track.id)}
               >
-                {timeline.clips
-                  .filter((c) => c.trackId === track.id && !c.compound)
+                {drawn
+                  .filter((c) => c.trackId === track.id)
                   .map((c) => (
                     <TimelineClip
                       clip={c}

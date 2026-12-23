@@ -18,3 +18,8 @@ it('clones the chosen recording and marks long or failed lines', () => {
   expect(onlinePatch(line, { ok: true, filePath: 'a.wav', durationSec: 4 }).status).toBe('overflow');
   expect(onlinePatch(line, { ok: false }).status).toBe('error');
 });
+
+it('uses the name and sound the user gave a profile', () => {
+  const request = onlineRequest({ ...line, speaker: 'male2' }, { ...settings, voiceProfiles: { male2: { style: 'A calm monk' } } });
+  expect(request.voiceProfile?.designPrompt).toBe('A calm monk');
+});

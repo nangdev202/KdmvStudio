@@ -1,11 +1,11 @@
 /** Voices Translate-page lines with online VoxCPM2, one line at a time. */
 import type { TtsSynthesizeRequest, TtsSynthesizeResult } from '../types/audioGen';
 import type { TranslatorSegment, TranslatorSettings } from '../types/translator';
-import { VOICE_SLOTS } from './voiceProfiles';
+import { profileOf } from './voiceProfiles';
 
 export function onlineRequest(segment: TranslatorSegment, settings: TranslatorSettings): TtsSynthesizeRequest {
   // a line with no profile follows the voice chosen for the whole video
-  const slot = VOICE_SLOTS.find((s) => s.id === (segment.speaker ?? (settings.khmerVoice === 'voxcpm2-female' ? 'female' : 'male')))!;
+  const slot = profileOf(segment.speaker ?? (settings.khmerVoice === 'voxcpm2-female' ? 'female' : 'male'), settings.voiceProfiles);
   const recording = settings.voiceRefs?.[slot.id];
   return {
     text: segment.khmerText.trim(),
