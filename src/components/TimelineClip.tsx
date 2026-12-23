@@ -57,6 +57,7 @@ export function TimelineClip({ clip }: { clip: TimelineClipState }) {
   return <div className={`clip ${selected ? 'selected' : ''} ${trimming ? 'trimming' : ''}`} draggable={!trimming && !locked}
     style={{ left: clip.startTime * zoom, width: clip.duration * zoom, background: clip.color }} onClick={select}
     onDragStart={e => { grab.current = e.clientX - e.currentTarget.getBoundingClientRect().left; }}
+    onContextMenu={e => { e.preventDefault(); const roles=['dialogue','music','sfx'] as const; const current=(clip as any).audioRole; useTimelineStore.getState().setClipAudioRole(clip.id, roles[(Math.max(0,roles.indexOf(current))+1)%roles.length]); }}
     onDragEnd={e => {
       const box = e.currentTarget.parentElement?.getBoundingClientRect();
       if (box && e.clientX) useTimelineStore.getState().moveClip(clip.id, Math.max(0, (e.clientX - grab.current - box.left) / zoom));
