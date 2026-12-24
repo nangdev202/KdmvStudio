@@ -50,6 +50,7 @@ export function applyCaptionPresetToClip(
       // the preview and the export read `stroke`; a second language keeps its color
       stroke: preset.style.strokeWidth ?? clip.textStyle?.stroke ?? currentText.strokeWidth,
       secondaryColor: clip.textStyle?.secondaryColor,
+      highlightColor: preset.karaokeHighlightColor,
     } as any,
   } as TimelineClipState;
 }

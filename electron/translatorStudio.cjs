@@ -105,12 +105,67 @@ async function openPromptFile() {
   return { ok: true, filePath: promptPath };
 }
 
+// The process that keeps the local voice model loaded between previews and dubbing runs.
+const VOICE_IDLE_MS = 10 * 60 * 1000;
+let voice = null;
+
+/** Stops it and frees the graphics memory. A running voice job ends with it. */
+function releaseVoice() {
+  if (!voice) return;
+  clearTimeout(voice.idle);
+  const { proc } = voice;
+  voice = null;
+  try { proc.kill(); } catch {}
+}
+
+/** Like releaseVoice, but leaves a job in progress alone. */
+function releaseIdleVoice() {
+  if (voice && !voice.job) releaseVoice();
+}
+
+function voiceServer(python) {
+  if (voice && voice.python !== python) releaseVoice();
+  if (voice) return voice;
+  const proc = tools.background(spawn(python, [tools.script('translator_worker.py'), '--serve'], {
+    cwd: ROOT,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1' },
+    windowsHide: true,
+  }));
+  const server = { proc, python, job: null, idle: null };
+  let buffer = '';
+  let stderr = '';
+  proc.stdout.on('data', (chunk) => {
+    buffer += chunk.toString('utf8');
+    for (let nl = buffer.indexOf('\n'); nl !== -1; nl = buffer.indexOf('\n')) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      try { server.job?.line(JSON.parse(line)); } catch { /* noise from libraries */ }
+    }
+  });
+  proc.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString('utf8')).slice(-2000); });
+  proc.stdin.on('error', () => {});
+  const ended = (reason) => {
+    if (voice === server) voice = null;
+    server.job?.ended(reason || stderr.trim().split('\n').slice(-4).join(' ') || 'The voice worker stopped.');
+  };
+  proc.on('error', (error) => ended(error.message));
+  proc.on('close', () => ended());
+  voice = server;
+  return server;
+}
+
+/** Stops a worker and what it started: on Windows its FFmpeg would otherwise keep running after it. */
+function killTree(proc) {
+  if (process.platform !== 'win32' || !proc.pid) return proc.kill('SIGTERM');
+  spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true }).on('error', () => proc.kill());
+}
+
 function cancelJob(senderId) {
   const job = activeJobs.get(senderId);
   if (job && !job.killed) {
     job.canceled = true;
     try {
-      job.proc.kill('SIGTERM');
+      killTree(job.proc);
     } catch {}
     activeJobs.delete(senderId);
     return { ok: true, canceled: true };
@@ -119,16 +174,22 @@ function cancelJob(senderId) {
 }
 
 function cancelAllJobs() {
+  releaseVoice();
   for (const [id] of activeJobs) cancelJob(id);
 }
 
 function runAction(sender, userDataDir, action, payload = {}, ai) {
   const senderId = sender.id;
   // Allow fast probe/tts_preview alongside or sequentially, cancel overlapping long jobs cleanly
-  const isLongJob = ['transcribe', 'translate', 'dub_all', 'export', 'mix_audio', 'detect_voices'].includes(action);
+  const isLongJob = ['transcribe', 'translate', 'dub_all', 'export', 'mix_audio', 'detect_voices', 'character_voices'].includes(action);
   if (isLongJob && activeJobs.has(senderId)) {
     return Promise.reject(new Error('Another translator task is already running. Cancel it first.'));
   }
+
+  // Whisper and the voice model do not both fit on a small graphics card.
+  if (action === 'transcribe' || action === 'detect_voices') releaseVoice();
+  const resident = payload.provider === 'voxcpm2' && (action === 'dub_all' || action === 'tts_preview');
+  if (resident && voice?.job) return Promise.reject(new Error('The local voice is still busy. Wait for it to finish or cancel it.'));
 
   return new Promise((resolve, reject) => {
     const tmpDir = path.join(os.tmpdir(), 'kdmv-translator-ipc');
@@ -140,10 +201,16 @@ function runAction(sender, userDataDir, action, payload = {}, ai) {
     const { apiKey: _ignored, ...request } = payload;
     const gemini = action === 'translate' ? ai?.getSettings().providers.gemini : undefined;
     const geminiKey = action === 'translate' ? ai?.getKey('gemini') : '';
+    const customPy =
+      typeof payload.voxcpmPythonPath === 'string' && payload.voxcpmPythonPath.trim()
+        ? payload.voxcpmPythonPath.trim()
+        : String(loadConfig(userDataDir).voxcpmPythonPath || '').trim();
+    const stemPython = customPy && fs.existsSync(customPy) ? customPy : tools.pythonBinary();
     const enrichedPayload = {
       ...request,
       ...(gemini ? { timeoutSec: gemini.timeoutSec, maxRetries: gemini.retries } : {}),
       ffmpegBinary: tools.ffmpegBinary(),
+      stemPython,
       workDir: path.join(userDataDir, 'translator-work'),
       fontsDir: path.join(ROOT, 'public', 'fonts'),
       promptPath: path.join(ROOT, 'prompts', 'translate.txt'),
@@ -151,17 +218,51 @@ function runAction(sender, userDataDir, action, payload = {}, ai) {
     };
     fs.writeFileSync(payloadFile, JSON.stringify(enrichedPayload), 'utf8');
 
-    const customPy =
-      payload.provider === 'voxcpm2' && typeof payload.voxcpmPythonPath === 'string' && payload.voxcpmPythonPath.trim()
-        ? payload.voxcpmPythonPath.trim()
-        : '';
-    const python = customPy && fs.existsSync(customPy) ? customPy : tools.pythonBinary();
+    const python = payload.provider === 'voxcpm2' ? stemPython : tools.pythonBinary();
+    if (resident) {
+      onVoiceStart?.();
+      const server = voiceServer(python);
+      clearTimeout(server.idle);
+      const jobRecord = { proc: server.proc, canceled: false };
+      if (isLongJob) activeJobs.set(senderId, jobRecord);
+      const send = (evt) => {
+        if (!sender.isDestroyed()) sender.send('translator:event', { action, ...evt, ...(typeof evt.message === 'string' ? { message: redact(evt.message) } : {}) });
+      };
+      const finish = (settle, value) => {
+        server.job = null;
+        if (isLongJob) activeJobs.delete(senderId);
+        try { fs.unlinkSync(payloadFile); } catch {}
+        if (voice === server) server.idle = setTimeout(releaseVoice, VOICE_IDLE_MS);
+        settle(value);
+      };
+      server.job = {
+        line(evt) {
+          if (evt.type === 'result') finish(resolve, evt.data);
+          else if (evt.type === 'error') finish(reject, new Error(redact(evt.error || 'Worker error')));
+          else send(evt);
+        },
+        ended(reason) {
+          if (!jobRecord.canceled) return finish(reject, new Error(redact(reason)));
+          send({ type: 'progress', percent: 0, message: 'Cancelled' });
+          finish(resolve, { canceled: true });
+        },
+      };
+      server.proc.stdin.write(JSON.stringify({ action, payload: payloadFile }) + '\n');
+      return;
+    }
+
     const script = tools.script('translator_worker.py');
-    const proc = spawn(python, [script, '--action', action, '--payload', payloadFile], {
+    const proc = tools.background(spawn(python, [script, '--action', action, '--payload', payloadFile], {
       cwd: ROOT,
-      env: { ...process.env, PYTHONUTF8: '1', PYTHONUNBUFFERED: '1', ...(geminiKey ? { KDMV_GEMINI_API_KEY: geminiKey } : {}) },
+      env: {
+        ...process.env,
+        PYTHONUTF8: '1',
+        PYTHONUNBUFFERED: '1',
+        ...(geminiKey ? { KDMV_GEMINI_API_KEY: geminiKey } : {}),
+        ...(action === 'transcribe' ? ai?.sttEnv?.() : {}),
+      },
       windowsHide: true,
-    });
+    }));
 
     const jobRecord = { proc, canceled: false };
     if (isLongJob) activeJobs.set(senderId, jobRecord);
@@ -232,7 +333,13 @@ function runAction(sender, userDataDir, action, payload = {}, ai) {
   });
 }
 
+let onVoiceStart = null;
+/** Lets the app unload its other copy of the voice model first. */
+const setVoiceStartHook = (hook) => { onVoiceStart = hook; };
+
 module.exports = {
+  releaseIdleVoice,
+  setVoiceStartHook,
   loadConfig,
   saveConfig,
   pickVideo,

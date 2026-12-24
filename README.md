@@ -1,4 +1,4 @@
-# KdmvStudio
+# Kdmv Studio
 
 A desktop video editor with Khmer captions, translation and dubbing. Built with
 Electron, React and TypeScript; export runs through FFmpeg.
@@ -13,6 +13,15 @@ Electron, React and TypeScript; export runs through FFmpeg.
 - Khmer translation and dubbing from inside the editor
 - Preview proxies for smoother playback, and MP4 export with FFmpeg
 - Projects saved as `.capproj` files
+
+## Minimum computer
+
+- Intel i7 7th gen or better (8 threads or more)
+- 8 GB RAM
+- NVIDIA GeForce GTX 1050 (2 GB) or better
+
+The app also runs without the graphics card, more slowly. Settings, then System,
+shows what was found. The local VoxCPM2 voice needs a 6 GB card; Edge TTS works on any computer.
 
 ## Requirements
 
@@ -81,7 +90,7 @@ system section, and choose **Check requirements**.
 npm run dist:win
 ```
 
-This creates `release\KdmvStudio-Setup-<version>.exe`. The installer is not code
+This creates `release\Kdmv Studio-Setup-<version>.exe`. The installer is not code
 signed, so Windows SmartScreen may warn about it.
 
 FFmpeg and Python are not included. The first-start check installs them.
@@ -211,7 +220,7 @@ All are optional.
 | `MUSIC_API_URL`, `MUSIC_API_KEY` | Service for music generation |
 | `VOXCPM2_API_URL`, `VOXCPM2_API_KEY` | Optional OpenAI-compatible VoxCPM2 speech endpoint and bearer token |
 
-For local VoxCPM2, install `voxcpm` in the Python environment selected by KdmvStudio and make the VoxCPM2 weights available to Hugging Face. The worker keeps the model loaded while the app runs. If the package or weights are unavailable, local voiceover fails with the reason. It uses Edge TTS instead only when **Allow online fallback** is on. A remote server receives a cloning sample as `voice_profile.referenceAudioBase64`.
+For local VoxCPM2, install `voxcpm` in the Python environment selected by Kdmv Studio and make the VoxCPM2 weights available to Hugging Face. The worker keeps the model loaded while the app runs. If the package or weights are unavailable, local voiceover fails with the reason. It uses Edge TTS instead only when **Allow online fallback** is on. A remote server receives a cloning sample as `voice_profile.referenceAudioBase64`.
 
 ## Keyboard shortcuts
 

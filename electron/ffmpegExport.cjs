@@ -2,8 +2,8 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { ffmpegBinary } = require('./tools.cjs');
-const { getDeviceProfile } = require('./deviceProfile.cjs');
+const { ffmpegBinary, background } = require('./tools.cjs');
+const { detectDevice } = require('./deviceProfile.cjs');
 const processControl = require('./processControl.cjs');
 const { hasMask, keyFilters, maskExpression } = require('./compositing.ts');
 
@@ -281,6 +281,7 @@ function duckingRole(c, track = {}) {
   if (c.audioRole === 'music') return 'music';
   if (c.audioRole === 'dialogue' || c.audioRole === 'voice') return 'voice';
   if (c.audioRole) return 'other';
+  if (c.cueId || c.id?.startsWith('vo-')) return 'voice';
   const names = `${track.name ?? ''} ${c.name ?? ''}`.toLowerCase();
   if (/bgm|music|accompaniment|instrumental/.test(names)) return 'music';
   if (/sfx|effect|foley/.test(names)) return 'other';
@@ -319,7 +320,8 @@ function videoEncodeArgs(options = {}, hwEncoder = 'libx264') {
     return ['-c:v', 'h264_videotoolbox', '-q:v', String(qv), '-allow_sw', '1', '-realtime', '0'];
   }
   if (hwEncoder === 'h264_nvenc') {
-    return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq', String(crf)];
+    const speed = options.preset === 'slow' ? 'p6' : 'p4';
+    return ['-c:v', 'h264_nvenc', '-preset', speed, '-cq', String(crf)];
   }
   if (hwEncoder === 'h264_qsv') {
     return ['-c:v', 'h264_qsv', '-global_quality', String(crf)];
@@ -356,12 +358,39 @@ function parseLoudness(log) {
 }
 
 /** Arguments that play only the timeline's sound into `loudnorm`; null when it has none. */
-function buildLoudnessArgs({ project, hasAudio, target }) {
-  const clips = usedClips(project).filter(c => c.type !== 'text' && c.type !== 'effect' && !c.freeze && !IMAGE.test(c.src) && !trackOf(project, c).muted && hasAudio(c.src));
+function needsSeparation(c, track) {
+  return !c.audioRole && c.type !== 'audio' && duckingRole(c, track) === 'voice';
+}
+
+// Resolve audio independently of picture, for both loudness and final rendering.
+function mixSource(c, project, options, hasAudio) {
+  const track = trackOf(project, c);
+  if (c.freeze || IMAGE.test(c.src) || track.muted) return null;
+  const role = duckingRole(c, track);
+  const stems = c.dialogueStems;
+  if (c.dialogueMuted || (options.instrumentalOnly && stems && stems.source === c.src && !['music', 'sfx'].includes(c.audioRole))) {
+    if (!stems?.music || stems.source !== c.src || !hasAudio(stems.music))
+      throw new Error(`Missing instrumental stem for ${c.name}. Run dialogue separation again.`);
+    return { src: stems.music, role: 'music' };
+  }
+  if (!hasAudio(c.src)) return null;
+  if (options.instrumentalOnly) {
+    if (needsSeparation(c, track) && c.volume !== 0) throw new Error('Separate dialogue before rendering mixed video.');
+    if (role === 'voice') return null;
+  }
+  return { src: c.src, role };
+}
+
+function buildLoudnessArgs({ project, hasAudio, target, options = {} }) {
+  const clips = usedClips(project).flatMap(c => {
+    if (c.type === 'text' || c.type === 'effect') return [];
+    const source = mixSource(c, project, options, hasAudio);
+    return source ? [{ ...c, ...source }] : [];
+  });
   if (!clips.length) return null;
   const duration = num(Math.max(0, ...usedClips(project).map(c => c.startTime + c.duration)));
   const inputs = clips.flatMap(c => ['-i', c.src]);
-  const sounds = clips.map((c, i) => ({ label: `[sound${i}]`, role: duckingRole(c, trackOf(project, c)) }));
+  const sounds = clips.map((c, i) => ({ label: `[sound${i}]`, role: c.role }));
   const filters = [];
   clips.forEach((c,i)=>appendAudioFilters(filters,c,i,i));
   filters.push(...mixSounds(sounds, project.autoDucking, duration),`[aout]${loudnormFilter(target)}[measured]`);
@@ -387,9 +416,11 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
 
   for (const c of clips) {
     if (c.type === 'text' || c.type === 'effect') continue;
+    const source = mixSource(c, project, options, hasAudio);
+    if (c.type === 'audio' && !source) continue;
     const image = IMAGE.test(c.src);
     if (image) inputs.push('-loop', '1', '-t', String(num(c.inPoint + c.duration * speedOf(c))));
-    inputs.push('-i', c.src);
+    inputs.push('-i', c.type === 'audio' ? source.src : c.src);
     if (c.type !== 'audio') {
       const t = c.transform ?? {};
       const next = `canvas${index}`;
@@ -412,9 +443,13 @@ function buildExportArgs({ project, output, options = {}, hasAudio, subtitles, f
       filters.push(`[${canvas}][layer${index}]overlay=x='(W-w)/2+(${animation(c, 'x', local, k) ?? num((t.x ?? 0) * k)})${shakeX}${slide}':y='(H-h)/2+(${animation(c, 'y', local, k) ?? num((t.y ?? 0) * k)})${shakeY}':eof_action=pass${keepAlpha}:enable='between(t,${num(c.startTime)},${num(c.startTime + shownFor)})'[${next}]`);
       canvas = next;
     }
-    if (!image && !c.freeze && !trackOf(project, c).muted && hasAudio(c.src)) {
+    if (source) {
+      if (c.type !== 'audio' && source.src !== c.src) {
+        inputs.push('-i', source.src);
+        index++;
+      }
       appendAudioFilters(filters,c,index,index);
-      sounds.push({ label: `[sound${index}]`, role: duckingRole(c, trackOf(project, c)) });
+      sounds.push({ label: `[sound${index}]`, role: source.role });
     }
     index++;
   }
@@ -495,6 +530,7 @@ function withAvailableFonts(ass, dirs) {
 function exportTimeline({ project, output, options = {}, subtitles, luts, loudness }, onProgress = () => {}, ffmpeg = ffmpegBinary()) {
   let child;
   let cancelled = false;
+  let separation;
   let paused = false;
   const stopIfCancelled = () => { if (cancelled) throw new Error('Export cancelled'); };
   const running = () => child && child.exitCode === null && child.pid;
@@ -506,11 +542,14 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
 
   async function render() {
     const media = usedClips(project).filter(c => c.type !== 'text' && c.type !== 'effect');
+    if (media.some(c => [c.src, c.dialogueStems?.music, c.dialogueStems?.vocals].some(file =>
+      file && path.relative(path.resolve(file), path.resolve(output)) === '')))
+      throw new Error('Choose a different export file to preserve the source and stems.');
     const missing = [...new Set(media.filter(c => !path.isAbsolute(c.src || '') || !fs.existsSync(c.src)).map(c => c.name))];
     if (missing.length) throw new Error(`Media files not found for: ${missing.join(', ')}`);
 
     const audio = new Set();
-    for (const src of new Set(media.map(c => c.src))) {
+    for (const src of new Set(media.flatMap(c => [c.src, ...stemInputs(c, options)]))) {
       if (/Stream #.*Audio:/.test(await capture(ffmpeg, ['-hide_banner', '-i', src]))) audio.add(src);
     }
     if (subtitles && !/\sass\s/.test(await capture(ffmpeg, ['-hide_banner', '-filters']))) {
@@ -521,6 +560,29 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'kdmv-export-'));
     const partial = `${output}.part${path.extname(output) || '.mp4'}`;
     try {
+      if (options.instrumentalOnly) {
+        const replacements = new Map();
+        for (const c of media) {
+          const track = trackOf(project, c);
+          if (track.muted || c.freeze || c.volume === 0 || !audio.has(c.src) ||
+              !needsSeparation(c, track) || c.dialogueStems?.source === c.src) continue;
+          stopIfCancelled();
+          if (!replacements.has(c.src)) {
+            const cleanup = require('./audioCleanup.cjs');
+            const python = await cleanup.pythonFor('stems');
+            stopIfCancelled();
+            separation = cleanup.run({ mode: 'stems', source: c.src, outDir: work }, undefined, { python, ffmpeg, spawn });
+            const files = await separation.promise;
+            const music = files.find(f => f.role === 'music').path;
+            replacements.set(c.src, { source: c.src, music, vocals: files.find(f => f.role === 'vocals').path });
+            audio.add(music);
+          }
+        }
+        stopIfCancelled();
+        project = { ...project, clips: project.clips.map(c =>
+          replacements.has(c.src) && needsSeparation(c, trackOf(project, c))
+            ? { ...c, dialogueStems: replacements.get(c.src) } : c) };
+      }
       const bundledFonts = path.join(__dirname, '..', 'public', 'fonts');
       if (subtitles) fs.writeFileSync(path.join(work, 'captions.ass'), withAvailableFonts(subtitles, [bundledFonts, ...systemFontDirs()]), 'utf8');
       const fontsDir = fs.existsSync(bundledFonts) ? bundledFonts : undefined;
@@ -530,14 +592,14 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
         lutFiles[clipId] = `lut${i}.cube`;
       });
       let measured = null;
-      const measureArgs = loudness && buildLoudnessArgs({ project, hasAudio: src => audio.has(src), target: loudness });
+      const measureArgs = loudness && buildLoudnessArgs({ project, options, hasAudio: src => audio.has(src), target: loudness });
       if (measureArgs) measured = await measure(measureArgs);
       stopIfCancelled();
-      const profile = getDeviceProfile();
-      const hwEncoder = options.hardwareAcceleration === false ? 'libx264' : profile.hwEncoder;
-      const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass', fontsDir, hwEncoder, lutFiles, loudness: measured && { ...loudness, measured } });
-      await new Promise((resolve, reject) => {
-        started(spawn(ffmpeg, args, { cwd: work }));
+      const hwEncoder = options.hardwareAcceleration === false ? 'libx264' : (await detectDevice()).hwEncoder;
+      stopIfCancelled();
+      const encode = (encoder) => new Promise((resolve, reject) => {
+        const { args, duration } = buildExportArgs({ project, output: partial, options, hasAudio: src => audio.has(src), subtitles: subtitles && 'captions.ass', fontsDir, hwEncoder: encoder, lutFiles, loudness: measured && { ...loudness, measured } });
+        background(started(spawn(ffmpeg, args, { cwd: work })));
         let buffer = '';
         let log = '';
         child.stdout.on('data', data => {
@@ -554,6 +616,14 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
           ? resolve()
           : reject(new Error(cancelled ? 'Export cancelled' : `FFmpeg failed: ${log.trim().split('\n').slice(-3).join(' ')}`))));
       });
+      try {
+        await encode(hwEncoder);
+      } catch (error) {
+        // the graphics encoder can refuse a job (too many sessions, an old driver): do it on the processor
+        if (cancelled || hwEncoder === 'libx264' || options.alpha) throw error;
+        onProgress(0);
+        await encode('libx264');
+      }
       fs.renameSync(partial, output);
       onProgress(100);
     } finally {
@@ -579,7 +649,7 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
 
   return {
     promise: render(),
-    cancel: () => { cancelled = true; child?.kill('SIGKILL'); },
+    cancel: () => { cancelled = true; separation?.cancel(); child?.kill('SIGKILL'); },
     pause: async () => {
       paused = true;
       if (!running()) return;
@@ -598,9 +668,14 @@ function exportTimeline({ project, output, options = {}, subtitles, luts, loudne
 }
 
 /** How loud the timeline is now; null when it is silent. */
+function stemInputs(c, options = {}) {
+  const music = c.dialogueStems?.music;
+  return (c.dialogueMuted || options.instrumentalOnly) && music && path.isAbsolute(music) ? [music] : [];
+}
+
 async function measureLoudness({ project, target }, ffmpeg = ffmpegBinary()) {
   const audio = new Set();
-  for (const src of new Set(usedClips(project).filter(c => c.src).map(c => c.src))) {
+  for (const src of new Set(usedClips(project).filter(c => c.src).flatMap(c => [c.src, ...stemInputs(c)]))) {
     if (/Stream #.*Audio:/.test(await capture(ffmpeg, ['-hide_banner', '-i', src]))) audio.add(src);
   }
   const args = buildLoudnessArgs({ project, hasAudio: src => audio.has(src), target });

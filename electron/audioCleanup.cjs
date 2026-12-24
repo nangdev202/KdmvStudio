@@ -36,7 +36,7 @@ function findFile(dir, name) {
  * Processes the whole of `source` into new WAV files in `outDir`; the source is not touched.
  * Returns { promise: [{ role, path }], cancel }. Nothing is left behind on failure or cancel.
  */
-function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: ffmpegBinary(), python: pythonBinary(), spawn }) {
+function run({ mode, source, outDir, keep: songs }, onProgress = () => {}, tools = { ffmpeg: ffmpegBinary(), python: pythonBinary(), spawn }) {
   if (!['denoise', 'dereverb', 'stems'].includes(mode)) throw new Error('Unknown audio tool.');
   let child;
   let cancelled = false;
@@ -81,7 +81,7 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
 
   async function work() {
     const earlier = [finished('vocals'), finished('music')];
-    if (mode === 'stems' && earlier.every((f) => fs.existsSync(f.path))) return earlier;
+    if (mode === 'stems' && earlier.every((f) => fs.statSync(f.path, { throwIfNoEntry: false })?.size > 0)) return earlier;
     fs.mkdirSync(outDir, { recursive: true });
     const temp = fs.mkdtempSync(path.join(outDir, '.work-'));
     try {
@@ -94,25 +94,72 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
       const input = path.join(temp, 'input.wav');
       if (mode === 'denoise') {
         const out = path.join(temp, 'clean.wav');
-        await step(tools.ffmpeg, ['-y', '-i', source, '-vn', '-af', 'highpass=f=60,afftdn=nr=12:nf=-30:tn=1', '-ar', '48000', out], ffmpegPercent, 0, 100);
+        await step(tools.ffmpeg, ['-y', '-i', source, '-vn', '-af', 'highpass=f=70,afftdn=nr=10:nf=-38:tn=0', '-ar', '48000', out], ffmpegPercent, 0, 100);
         return [keep(out, 'clean')];
       }
-      await step(tools.ffmpeg, ['-y', '-i', source, '-vn', '-ar', '48000', '-ac', '2', input], ffmpegPercent, 0, 10);
+      // DeepFilterNet (`df.enhance`) runs at 48 kHz; Demucs (`htdemucs`) runs natively at 44.1 kHz stereo
+      const targetRate = mode === 'dereverb' ? '48000' : '44100';
+      await step(tools.ffmpeg, ['-y', '-i', source, '-vn', '-ar', targetRate, '-ac', '2', input], ffmpegPercent, 0, 10);
       const out = path.join(temp, 'out');
       if (mode === 'dereverb') {
         await step(tools.python, ['-m', 'df.enhance', '--output-dir', out, input], tqdmPercent, 10, 100);
         return [keep(fs.existsSync(out) ? findFile(out, /\.wav$/i) : null, 'dry')];
       }
-      await step(tools.python, ['-m', 'demucs', '--two-stems=vocals', '-o', out, input], tqdmPercent, 10, 100);
+      try {
+        await step(tools.python, ['-m', 'demucs', '-n', 'htdemucs', '--two-stems=vocals', '-o', out, input], tqdmPercent, 10, 100);
+      } catch (error) {
+        if (cancelled) throw error;
+        throw new Error(`Demucs separation failed. Check Python, pip install demucs and htdemucs weights (first use requires a download). ${error.message}`);
+      }
       const made = (name) => (fs.existsSync(out) ? findFile(out, name) : null);
-      return [keep(made(/^vocals\.wav$/i), 'vocals'), keep(made(/^no_vocals\.wav$/i), 'music')];
+      const vocals = made(/^vocals\.wav$/i);
+      const music = made(/^no_vocals\.wav$/i);
+      if (![vocals, music].every(file => file && fs.statSync(file).size > 0))
+        throw new Error('Demucs did not produce both vocal and instrumental stems.');
+      return [keep(vocals, 'vocals'), keep(music, 'music')];
     } finally {
       fs.rmSync(temp, { recursive: true, force: true });
     }
   }
 
+  /**
+   * The music track with the original voices left in during the given [start, end] seconds: songs are sung by
+   * voices, so the separator takes them out with the speech. The plain stems stay as they are.
+   */
+  async function keepSongs(files) {
+    const edge = 0.15;
+    const ranges = (mode === 'stems' && Array.isArray(songs) ? songs : [])
+      .map(([from, to]) => [Number(from), Number(to)])
+      .filter(([from, to]) => Number.isFinite(from) && Number.isFinite(to) && to > from)
+      .sort((a, b) => a[0] - b[0])
+      .reduce((all, [from, to]) => {
+        const last = all.at(-1);
+        if (last && from <= last[1] + 2 * edge) last[1] = Math.max(last[1], to);
+        else all.push([from, to]);
+        return all;
+      }, []);
+    if (!ranges.length) return files;
+    const id = crypto.createHash('sha1').update(JSON.stringify(ranges)).digest('hex').slice(0, 8);
+    const file = path.join(outDir, `${stem}-music-songs-${id}.wav`);
+    if (!(fs.statSync(file, { throwIfNoEntry: false })?.size > 0)) {
+      // fades in and out over `edge` seconds, so the voices do not click on
+      const gain = ranges.map(([from, to]) => `clip((t-${(from - edge).toFixed(3)})/${edge},0,1)*clip((${(to + edge).toFixed(3)}-t)/${edge},0,1)`).join('+');
+      const of = (role) => files.find((f) => f.role === role).path;
+      const partial = `${file}.part.wav`;
+      try {
+        await step(tools.ffmpeg, ['-y', '-i', of('music'), '-i', of('vocals'), '-filter_complex',
+          `[1:a]volume='min(1,${gain})':eval=frame[sung];[0:a][sung]amix=inputs=2:duration=first:normalize=0[out]`,
+          '-map', '[out]', partial], () => null, 100, 100);
+        fs.renameSync(partial, file);
+      } finally {
+        fs.rmSync(partial, { force: true });
+      }
+    }
+    return files.map((f) => (f.role === 'music' ? { ...f, path: file } : f));
+  }
+
   return {
-    promise: work(),
+    promise: work().then(keepSongs),
     cancel: () => {
       cancelled = true;
       child?.kill('SIGKILL');
@@ -121,25 +168,28 @@ function run({ mode, source, outDir }, onProgress = () => {}, tools = { ffmpeg: 
 }
 
 /** One job at a time, per app. */
+// Timeline and queued exports must discover the same optional voice environment.
+let voicePython;
+async function pythonFor(mode) {
+  const other = voicePython?.();
+  return other && mode !== 'denoise' && (await status(other))[mode]?.available ? other : pythonBinary();
+}
+
 function registerAudioCleanup({ app, ipcMain, otherPython }) {
+  voicePython = otherPython;
   let current = null;
-  /** The voice engine's own Python, which may have the GPU, is used when it has the tool. */
-  const pythonFor = async (mode) => {
-    const other = otherPython?.();
-    return other && mode !== 'denoise' && (await status(other))[mode]?.available ? other : pythonBinary();
-  };
   ipcMain.handle('audioClean:status', async () => {
     const [own, other] = await Promise.all([status(), otherPython ? status(otherPython()) : null]);
     for (const mode of ['dereverb', 'stems']) if (other?.[mode]?.available) own[mode] = other[mode];
     return own;
   });
-  ipcMain.handle('audioClean:run', async (event, { mode, source }) => {
+  ipcMain.handle('audioClean:run', async (event, { mode, source, keep }) => {
     if (current) return { ok: false, error: 'Another clean-up is still running.' };
     try {
       if (!path.isAbsolute(source || '') || !fs.existsSync(source)) throw new Error('The source file was not found.');
       current = { cancel: () => {} };
       const tools = { ffmpeg: ffmpegBinary(), python: await pythonFor(mode), spawn };
-      current = run({ mode, source, outDir: path.join(app.getPath('userData'), 'audio-cleanup') }, (percent) => {
+      current = run({ mode, source, keep, outDir: path.join(app.getPath('userData'), 'audio-cleanup') }, (percent) => {
         if (!event.sender.isDestroyed()) event.sender.send('audioClean:progress', { percent });
       }, tools);
       return { ok: true, files: await current.promise };
@@ -153,4 +203,4 @@ function registerAudioCleanup({ app, ipcMain, otherPython }) {
   app.on('before-quit', () => current?.cancel());
 }
 
-module.exports = { status, run, registerAudioCleanup };
+module.exports = { status, run, pythonFor, registerAudioCleanup };

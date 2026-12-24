@@ -19,6 +19,13 @@ export interface VoxCpmSettings {
   device: 'auto' | 'cuda' | 'mps' | 'cpu';
   /** Voice description used when a line has none of its own. */
   style: string;
+  /** Where characters' copied voices are spoken. */
+  cloneBackend: import('./audioGen').CloneBackend;
+  localCloneEngine: import('./audioGen').LocalCloneEngine;
+  /** Empty means the server's usual address on this computer. */
+  gptSovitsUrl: string;
+  /** Folder with one trained `<character>.pth` per character. */
+  rvcModelsDir: string;
 }
 
 /** Saved by the main process. Holds no keys. */

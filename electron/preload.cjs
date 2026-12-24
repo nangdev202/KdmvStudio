@@ -7,6 +7,10 @@ contextBridge.exposeInMainWorld('kdmv', {
   cancelTts: () => ipcRenderer.invoke('audio:tts-cancel'),
   ttsHealthV2: () => ipcRenderer.invoke('tts:health'),
   ttsSynthesize: (request) => ipcRenderer.invoke('tts:synthesize', request),
+  voiceCloneHealth: () => ipcRenderer.invoke('voice-clone:health'),
+  voiceCloneRegister: (voice) => ipcRenderer.invoke('voice-clone:register', voice),
+  voiceLibraryKeep: (voice) => ipcRenderer.invoke('voice-library:keep', voice),
+  voiceLibraryRemove: (id) => ipcRenderer.invoke('voice-library:remove', id),
   ttsCancel: (requestId) => ipcRenderer.invoke('tts:cancel', requestId),
   pickVoiceReference: () => ipcRenderer.invoke('audio:pick-voice-reference'),
   onSubtitleTtsProgress: (callback) => {
@@ -25,6 +29,7 @@ contextBridge.exposeInMainWorld('kdmv', {
   testProvider: (providerId, model) => ipcRenderer.invoke('ai:testProvider', { providerId, model }),
   translateSubtitles: (request) => ipcRenderer.invoke('captions:translate', request),
   cancelCaptionTranslation: (requestId) => ipcRenderer.invoke('captions:cancel', requestId),
+  exportCharacterReferences: request => ipcRenderer.invoke('captions:export-references', request),
   transcribeKhmerKeepMix: (request) => ipcRenderer.invoke('captions:transcribe-khmer', request),
   cancelKhmerTranscription: (requestId) => ipcRenderer.invoke('captions:cancel', requestId),
   onKhmerTranscribeProgress: (callback) => {
@@ -101,6 +106,24 @@ contextBridge.exposeInMainWorld('kdmv', {
     const listener = (_, progress) => callback(progress);
     ipcRenderer.on('proxy:progress', listener);
     return () => ipcRenderer.removeListener('proxy:progress', listener);
+  },
+  batchState: () => ipcRenderer.invoke('batch:state'),
+  batchStart: (request) => ipcRenderer.invoke('batch:start', request),
+  batchCancel: () => ipcRenderer.invoke('batch:cancel'),
+  batchPickVideos: () => ipcRenderer.invoke('batch:pick-videos'),
+  batchPickFolder: () => ipcRenderer.invoke('batch:pick-folder'),
+  onBatchState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('batch:state', listener);
+    return () => ipcRenderer.removeListener('batch:state', listener);
+  },
+  modelsList: () => ipcRenderer.invoke('models:list'),
+  modelsDownload: (name) => ipcRenderer.invoke('models:download', name),
+  modelsCancel: () => ipcRenderer.invoke('models:cancel'),
+  onModelProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('models:progress', listener);
+    return () => ipcRenderer.removeListener('models:progress', listener);
   },
   translatorPickVideo: () => ipcRenderer.invoke('translator:pick-video'),
   translatorPickAudio: () => ipcRenderer.invoke('translator:pick-audio'),

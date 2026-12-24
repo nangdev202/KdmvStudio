@@ -8,7 +8,7 @@ declare global {
       saveRecoverySnapshot(snapshot: unknown): Promise<string>;
       listRecoverySnapshots(): Promise<import('./projectSafety').RecoverySnapshot[]>;
       audioCleanStatus(): Promise<import('./audioCleanup').CleanupStatus>;
-      audioCleanRun(payload: { mode: import('./audioCleanup').CleanupMode; source: string }): Promise<import('./audioCleanup').CleanupResult>;
+      audioCleanRun(payload: { mode: import('./audioCleanup').CleanupMode; source: string; /** Seconds where the original voices stay in the music stem (songs). */ keep?: Array<[number, number]> }): Promise<import('./audioCleanup').CleanupResult>;
       audioCleanCancel(): Promise<void>;
       onAudioCleanProgress(callback: (event: { percent: number }) => void): () => void;
       exportDiagnostics(): Promise<{ ok: boolean; filePath?: string; error?: string }>;
@@ -33,9 +33,13 @@ declare global {
         hwEncoder: string;
         hasHwEncoder: boolean;
         tier: 'ultra' | 'balanced' | 'lite';
+        gpu: { name: string; vramGb: number; driver: string } | null;
+        requirements: Array<{ id: 'cpu' | 'ram' | 'gpu'; label: string; required: string; found: string; ok: boolean }>;
+        meetsMinimum: boolean;
+        localVoiceFits: boolean;
         recommended: {
           tier: 'ultra' | 'balanced' | 'lite';
-          whisperModel: 'tiny' | 'base' | 'small' | 'medium';
+          whisperModel: 'tiny' | 'base' | 'small' | 'medium' | 'large-v3-turbo';
           whisperThreads: number;
           ttsWorkers: number;
           geminiWorkers: number;
@@ -58,6 +62,15 @@ declare global {
       cancelKhmerTranscription(requestId:string): Promise<{ok:boolean}>;
       ttsHealth(): Promise<{ok:boolean;loaded:boolean;device:string;error?:string;remoteConfigured:boolean;deviceProfile: Awaited<ReturnType<NonNullable<Window['kdmv']>['deviceProfile']>>}>;
       cancelTts(): Promise<{ok:boolean}>;
+      voiceLibraryKeep(voice: { id: string; files: string[] }): Promise<string[]>;
+      voiceLibraryRemove(id: string): Promise<void>;
+      voiceCloneHealth(): Promise<{
+        remote: { configured: boolean; online: boolean; canClone: boolean; canRegister: boolean; error?: string };
+        local: { ok: boolean; error?: string; engines?: Array<{ id: string; ready: boolean; problem: string | null }> };
+      }>;
+      voiceCloneRegister(voice: { characterId: string; gender?: string; label?: string; clips: string[] }): Promise<
+        { ok: true; url: string; method: 'registered' | 'sample' | 'description'; voiceId?: string; note: string } | { ok: false; error: string }
+      >;
       ttsHealthV2(): Promise<import('./audioGen').TtsSynthesizeResult & {loaded?:boolean;remoteConfigured?:boolean;deviceProfile?:Awaited<ReturnType<NonNullable<Window['kdmv']>['deviceProfile']>>}>;
       ttsSynthesize(request: import('./audioGen').TtsSynthesizeRequest & {requestId?:string}): Promise<import('./audioGen').TtsSynthesizeResult>;
       ttsCancel(requestId?:string): Promise<{ok:boolean}>;
@@ -96,8 +109,26 @@ declare global {
       openExportFolder(filePath: string): Promise<{ ok: boolean }>;
       onExportProgress(callback: (progress: { percent: number }) => void): () => void;
       onExportComplete(callback: (result: { ok: boolean; output?: string; error?: string; canceled?: boolean; skipped?: string[] }) => void): () => void;
+      exportCharacterReferences(payload: { job: string; assignments: string[] }): Promise<{
+        folder: string;
+        profiles: Array<import('./audioGen').DetectedSpeakerInfo & { references: string[] }>;
+      } | null>;
       transcribeKhmerKeepMix(payload: import('./captionsPipeline').TranscribeKeepMixRequest): Promise<import('./captionsPipeline').TranscribeKeepMixResponse>;
       onKhmerTranscribeProgress(callback: (progress: { requestId?:string;stage: 'extract' | 'separate' | 'transcribe'; percent: number }) => void): () => void;
+      batchState(): Promise<import('./extras').BatchState>;
+      batchStart(request: {
+        files: string[];
+        folder: string;
+        characters?: Array<{ speakerId: string; refWav: string; sourceVideo: string; spans: Array<[number, number]> }>;
+      }): Promise<{ ok: boolean; error?: string }>;
+      batchCancel(): Promise<void>;
+      batchPickVideos(): Promise<string[]>;
+      batchPickFolder(): Promise<string | null>;
+      onBatchState(callback: (state: import('./extras').BatchState) => void): () => void;
+      modelsList(): Promise<import('./extras').ModelList>;
+      modelsDownload(name: string): Promise<import('./extras').ModelList>;
+      modelsCancel(): Promise<void>;
+      onModelProgress(callback: (progress: { name: string; percent: number }) => void): () => void;
       translatorPickVideo(): Promise<string | null>;
       translatorPickAudio(): Promise<string | null>;
       translatorPickExportPath(defaultName?: string): Promise<string | null>;

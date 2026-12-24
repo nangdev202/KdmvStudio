@@ -30,6 +30,9 @@ import type { CaptionLayout } from '../types/timeline';
 import { Button } from './ui/Button';
 import { useTimelineStore } from '../store/useTimelineStore';
 import { useMediaStore } from '../store/useMediaStore';
+import { useDubStore } from '../store/useDubStore';
+import { useProjectStore } from '../store/useProjectStore';
+import { projectKey } from '../hooks/useDubSync';
 import { readAudio, runAi } from '../utils/ai';
 import { PROVIDERS, providerChain, runRoute, type ProviderId } from '../utils/aiRouter';
 import { toLines, type Chunk, type Line } from '../utils/captions';
@@ -87,6 +90,7 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
   const [separateStems, setSeparateStems] = useState(false);
   const [speakerLabels, setSpeakerLabels] = useState(false);
   const [trimSilence, setTrimSilence] = useState(true);
+  const [highRecall, setHighRecall] = useState(true);
   const warnings = useRef(new Set<string>());
   const [engine, setEngine] = useState<'whisper' | 'builtin'>(window.kdmv ? 'whisper' : 'builtin');
   const asrChain = providerChain('asr', {
@@ -119,9 +123,14 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
       createAccompanimentTrack: separateStems,
       speakerLabels,
       trimSilence,
+      highRecall,
+      vocalIsolation: separateStems ? 'always' : 'auto',
     });
     if (!result.ok) throw new Error(result.error);
     result.warnings?.forEach((w) => warnings.current.add(w));
+    if (result.characters?.length) {
+      useDubStore.getState().applyDetectedSpeakers(projectKey(useProjectStore.getState()), result.characters);
+    }
     const capLang = language === 'km' || language === 'en' ? language : 'auto';
     const preset = captionPresets[karaoke ? 1 : 0];
     return {
@@ -185,6 +194,9 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
     let stemsAdded = 0;
     const notes: string[] = [];
     let failures = 0;
+    const batchCaptions: TimelineClipState[] = [];
+    let minFrom = Infinity;
+    let maxTo = -Infinity;
     try {
       for (const [number, clip] of sources.entries()) {
         clipLabel = sources.length > 1 ? `Clip ${number + 1}/${sources.length}` : clip.name;
@@ -194,7 +206,11 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
             provider === 'faster_whisper' ? whisperCaptions(clip) : builtinCaptions(clip, clipLabel)
           );
           const { made, stemPath } = routed.value;
-          if (made.length) useTimelineStore.getState().addCaptions(made, clip.startTime, clip.startTime + clip.duration);
+          if (made.length) {
+            batchCaptions.push(...made);
+            minFrom = Math.min(minFrom, clip.startTime);
+            maxTo = Math.max(maxTo, clip.startTime + clip.duration);
+          }
           added += made.length;
           if (routed.attempts.length) {
             notes.push(`${clipLabel} used ${PROVIDERS[routed.provider].label} (${routed.attempts[0].error})`);
@@ -211,6 +227,10 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
         }
       }
       if (failures === sources.length) throw new Error(notes.join(' · '));
+      if (batchCaptions.length) {
+        batchCaptions.sort((a, b) => a.startTime - b.startTime);
+        useTimelineStore.getState().addCaptions(batchCaptions, minFrom, maxTo);
+      }
     } finally {
       stop?.();
     }
@@ -512,6 +532,15 @@ export function CaptionsModal({ onClose, initialTab }: { onClose: () => void; in
                             <span>{tr("Segments Khmer & English phrases so each spoken word highlights in sync.")}</span>
                           </div>
                         </label>
+                        {useWhisper && (
+                          <label className={`toggle-card ${highRecall ? 'checked' : ''}`}>
+                            <input type="checkbox" checked={highRecall} onChange={(e) => setHighRecall(e.target.checked)} />
+                            <div className="toggle-copy">
+                              <strong>{tr("Zero-Skip / High-Recall Mode")}</strong>
+                              <span>{tr("Preserves soft speech & Khmer syllables with overlapping chunks, auto vocal isolation on BGM, and QC interval diagnostics.")}</span>
+                            </div>
+                          </label>
+                        )}
                         {useWhisper && (
                           <label className={`toggle-card ${trimSilence ? 'checked' : ''}`}>
                             <input type="checkbox" checked={trimSilence} onChange={(e) => setTrimSilence(e.target.checked)} />

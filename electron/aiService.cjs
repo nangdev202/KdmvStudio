@@ -18,7 +18,7 @@ const DEFAULTS = {
   voiceover: 'voxcpm2_local',
   allowCloudFallback: false,
   translation: { tone: 'natural', instructions: '' },
-  voxcpm: { remoteType: 'custom', cfgValue: 2, steps: 10, normalize: false, denoise: false, retryBadcase: true, device: 'auto', style: '' },
+  voxcpm: { remoteType: 'custom', cfgValue: 2, steps: 10, normalize: false, denoise: false, retryBadcase: true, device: 'auto', style: '', cloneBackend: 'auto', localCloneEngine: 'voxcpm2', gptSovitsUrl: '', rvcModelsDir: '' },
   voxcpmModelPath: 'openbmb/VoxCPM2',
   voiceFallbackOrder: ['voxcpm2_local','voxcpm2_remote','edge_tts'],
   routes: {
@@ -74,6 +74,10 @@ function cleanSettings(raw = {}) {
       retryBadcase: raw.voxcpm?.retryBadcase !== false,
       device: oneOf(raw.voxcpm?.device, ['auto', 'cuda', 'mps', 'cpu'], 'auto'),
       style: shortText(raw.voxcpm?.style, 200),
+      cloneBackend: oneOf(raw.voxcpm?.cloneBackend, ['auto', 'voxcpm-remote', 'local-python'], 'auto'),
+      localCloneEngine: oneOf(raw.voxcpm?.localCloneEngine, ['voxcpm2', 'gpt-sovits', 'xtts', 'rvc'], 'voxcpm2'),
+      gptSovitsUrl: /^https?:\/\//i.test(raw.voxcpm?.gptSovitsUrl ?? '') ? shortText(raw.voxcpm.gptSovitsUrl, 300) : '',
+      rvcModelsDir: shortText(raw.voxcpm?.rvcModelsDir, 400),
     },
     voxcpmModelPath: typeof raw.voxcpmModelPath==='string'&&raw.voxcpmModelPath.trim()?raw.voxcpmModelPath.trim():'openbmb/VoxCPM2',
     voiceFallbackOrder: Array.isArray(raw.voiceFallbackOrder)?[...new Set(raw.voiceFallbackOrder.filter(x=>['voxcpm2_local','voxcpm2_remote','edge_tts'].includes(x)))]:DEFAULTS.voiceFallbackOrder,
@@ -151,6 +155,25 @@ function createAiService({ userDataDir, safeStorage, tools, env = process.env, f
     return getSettings().voxcpm.remoteType === 'hf_space' && !key.startsWith('hf_') ? '' : key;
   };
 
+  /**
+   * Online speech-to-text engines for the transcription workers, as environment variables so no key is
+   * written to disk or shown in a command line. Empty unless online fallback is allowed.
+   */
+  function sttEnv() {
+    const settings = getSettings();
+    if (!settings.allowCloudFallback) return {};
+    const route = [settings.routes.transcribe.primaryProvider, ...settings.routes.transcribe.fallbackOrder];
+    const engines = [...new Set([...route, 'gemini', 'openai'])]
+      .filter((id) => (id === 'gemini' || id === 'openai') && getKey(id))
+      .map((id) => ({
+        provider: id,
+        key: getKey(id),
+        // the OpenAI override is a chat model, which cannot transcribe
+        model: id === 'gemini' ? settings.providerOverrides.gemini?.model || 'gemini-3.5-flash-lite' : 'gpt-4o-transcribe',
+      }));
+    return engines.length ? { KDMV_STT_CLOUD: JSON.stringify(engines) } : {};
+  }
+
   function state() {
     migrateLegacyKeys();
     return {
@@ -225,6 +248,7 @@ function createAiService({ userDataDir, safeStorage, tools, env = process.env, f
   return {
     state,
     getKey,
+    sttEnv,
     setKey,
     deleteKey: (provider) => keys.remove(provider),
     getSettings,
@@ -237,6 +261,10 @@ function createAiService({ userDataDir, safeStorage, tools, env = process.env, f
       remoteKey: remoteKey(),
       remoteType: getSettings().voxcpm.remoteType,
       generation: getSettings().voxcpm,
+      cloneBackend: getSettings().voxcpm.cloneBackend,
+      localCloneEngine: getSettings().voxcpm.localCloneEngine,
+      gptSovitsUrl: getSettings().voxcpm.gptSovitsUrl,
+      rvcModelsDir: getSettings().voxcpm.rvcModelsDir,
       modelPath: getSettings().voxcpmModelPath,
       fallbackOrder: getSettings().voiceFallbackOrder,
       timeoutMs: getSettings().providers.voxcpm2_remote.timeoutSec * 1000,

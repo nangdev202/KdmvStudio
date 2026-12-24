@@ -12,6 +12,8 @@ import argparse
 import asyncio
 import contextlib
 import json
+import subprocess
+import shutil
 import os
 import sys
 import time
@@ -166,6 +168,34 @@ def infer_lang(voice: str, explicit_lang: str | None = None) -> str:
     return "km"
 
 
+TRIM_TAIL = "areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.08,areverse"
+
+
+def trim_tail(audio_path: Path) -> None:
+    """Cuts the second or so of silence online voices add after the words, which pushed later lines back.
+
+    Only the end is cut, so word timings stay right. Without FFmpeg the file is left as it is.
+    """
+    ffmpeg = os.environ.get("FFMPEG_PATH") or shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    trimmed = audio_path.with_name(f"{audio_path.stem}.trim{audio_path.suffix}")
+    try:
+        done = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-i", str(audio_path), "-af", TRIM_TAIL, str(trimmed)],
+            capture_output=True,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        # a file that is nearly empty means everything read as silence; keep the original then
+        if done.returncode == 0 and (probe_duration_sec(trimmed) or 0) > 0.15:
+            os.replace(trimmed, audio_path)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        trimmed.unlink(missing_ok=True)
+
+
 def probe_duration_sec(audio_path: Path) -> float | None:
     """Read exact audio duration using PyAV if available."""
     try:
@@ -279,6 +309,7 @@ async def synthesize_one(
                 "words": [],
             }
 
+    await asyncio.to_thread(trim_tail, out_path)
     duration = probe_duration_sec(out_path)
     if duration is None and words:
         duration = round(max(w["end"] for w in words), 3)

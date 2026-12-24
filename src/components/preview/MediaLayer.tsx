@@ -95,7 +95,7 @@ function useSync(
     } else if (!el.paused) {
       el.pause();
     }
-  }, [active, shouldPlay, target, speed, muted, clip.reversed, clip.freeze, clip.volume]);
+  }, [clip.src, active, shouldPlay, target, speed, muted, clip.reversed, clip.freeze, clip.volume]);
 
   return ref;
 }

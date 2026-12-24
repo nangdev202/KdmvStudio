@@ -136,11 +136,15 @@ export async function translateSubtitlesBatch(
 ): Promise<TranslateSubtitlesResult> {
   if (!req.items.length) return { ok: false, items: [], error: 'No subtitles to translate.' };
   if (!req.targetLang) return { ok: false, items: [], error: 'Choose a target language.' };
+  // With no AI key only Google can answer. Say so now, so lines go in groups instead of failing over one by one.
+  const onlyGoogle = !req.provider && !req.geminiApiKey?.trim() && !Object.values(req.providerCredentials ?? {}).some(Boolean)
+    && !!req.route && [req.route.primaryProvider, ...req.route.fallbackOrder].includes('google');
+  const provider = onlyGoogle ? 'google' : req.provider;
 
   const out: Array<{ id: string; translated: string }> = new Array(req.items.length);
   // Google Translate throttles concurrent requests aggressively, so it gets two
   // workers and several lines per request. AI providers can take more at once.
-  const concurrency = req.provider === 'google' || !req.provider ? 2 : 4;
+  const concurrency = provider === 'google' || !provider ? 2 : 4;
   let cursor = 0;
   let firstError: string | undefined;
   /** Set once the service refuses us: asking again for every other line only makes it worse. */
@@ -151,7 +155,7 @@ export async function translateSubtitlesBatch(
     translateLine(text, req.sourceLang, req.targetLang, fetchImpl, {
       apiKey: req.geminiApiKey,
       model: req.geminiModel,
-    }, req.provider, glossary, req.route, req.providerCredentials, req.providerOverrides, req.signal, req.translation);
+    }, provider, glossary, req.route, req.providerCredentials, req.providerOverrides, req.signal, req.translation);
 
   const fail = (idx: number, reason: string) => {
     firstError ??= reason;
@@ -161,7 +165,7 @@ export async function translateSubtitlesBatch(
 
   const noteRefusal = (reason: string) => {
     if (/HTTP (401|403|404|429)\b/.test(reason)) {
-      refused = req.provider === 'google' && /HTTP 429/.test(reason)
+      refused = provider === 'google' && /HTTP 429/.test(reason)
         ? 'Google Translate is blocking this computer for now (too many requests, HTTP 429). Use Gemini or another AI key, or try again later.'
         : reason;
       firstError = refused;
@@ -207,7 +211,7 @@ export async function translateSubtitlesBatch(
   req.items.forEach((item, idx) => {
     const text = item.text.trim();
     const length = encodeURIComponent(text).length;
-    const groupable = req.provider === 'google' && text !== '' && !text.includes('\n') && needsTranslation({ text, locked: false });
+    const groupable = provider === 'google' && text !== '' && !text.includes('\n') && needsTranslation({ text, locked: false });
     const last = groups[groups.length - 1];
     if (groupable && size && last.length < 20 && size + length <= 4000) {
       last.push(idx);

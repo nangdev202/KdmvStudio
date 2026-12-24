@@ -1,4 +1,5 @@
-import type { TimelineClipState } from './editor';
+import type { CaptionWord, TimelineClipState } from './editor';
+import type { CaptionQcIssue } from '../utils/khmerCaptions';
 
 export type PipelineCueStatus = 'pending' | 'translated' | 'voiced' | 'inserted' | 'failed';
 export type PipelineStage = 'idle' | 'transcribing' | 'translating' | 'checking' | 'voicing' | 'inserting' | 'complete' | 'failed' | 'cancelled';
@@ -8,12 +9,28 @@ export interface PipelineCue {
   /** Also the id of its caption clip; the voiceover clip is `vo-<cueId>`. */
   cueId: string;
   groupId: string;
+  sourceClipId?: string;
   /** Timeline seconds. */
   startSec: number;
   endSec: number;
   sourceText: string;
   khmerText: string;
+  /** Preserved word-level timings mapped to timeline seconds. */
+  words?: CaptionWord[];
   speakerId?: string;
+  speaker?: import('../utils/voiceProfiles').VoiceSlot;
+  gender?: import('./audioGen').DetectedGender;
+  genderConfidence?: number;
+  pitchHz?: number | null;
+  asrConfidence?: number;
+  lowConfidence?: boolean;
+  clippedWords?: boolean;
+  speakingRateCps?: number;
+  speakingRateWpm?: number;
+  pauseBeforeSec?: number;
+  pauseAfterSec?: number;
+  assignedVoiceId?: string;
+  qcIssues?: CaptionQcIssue[];
   status: PipelineCueStatus;
   error?: string;
   wavPath?: string;

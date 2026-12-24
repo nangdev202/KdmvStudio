@@ -6,7 +6,60 @@ export type AudioGenMode = 'tts' | 'subtitles' | 'music' | 'sfx';
 
 export type TtsLanguage = 'km' | 'en' | 'th' | 'vi' | 'zh' | 'ja' | 'ko' | 'fr';
 export type TtsProviderId = 'edge_tts' | 'voxcpm2_local' | 'voxcpm2_remote';
-export interface VoiceProfile { provider: TtsProviderId; voiceId?: string; mode?: 'preset'|'design'|'clone'; designPrompt?: string; referenceAudioPath?: string; referenceTranscript?: string; }
+export type DetectedGender = 'male' | 'female' | 'child' | 'unknown';
+
+export interface DetectedSpeakerInfo {
+  referenceFolder?: string;
+  references?: string[];
+  speakerId: string;
+  label?: string;
+  gender: DetectedGender;
+  confidence: number;
+  pitchHz?: number | null;
+  voiceSlot?: string | null;
+  segmentCount?: number;
+  manualOverride?: boolean;
+}
+
+export interface VoiceProfile {
+  provider: TtsProviderId;
+  voiceId?: string;
+  mode?: 'preset' | 'design' | 'clone';
+  designPrompt?: string;
+  referenceAudioPath?: string;
+  referenceTranscript?: string;
+  label?: string;
+  gender?: DetectedGender;
+  genderConfidence?: number;
+  pitchHz?: number | null;
+  manualOverride?: boolean;
+  /** Set when the voice was copied from a character in a video. */
+  character?: CharacterVoiceModel;
+  /** Where this voice is spoken; unset follows the choice in Settings. */
+  cloneBackend?: CloneBackend;
+}
+export type CloneProvider = 'voxcpm-remote' | 'local-python';
+export type CloneBackend = 'auto' | CloneProvider;
+export type LocalCloneEngine = 'voxcpm2' | 'gpt-sovits' | 'xtts' | 'rvc';
+export interface CloneDiagnostics {
+  providerUsed?: CloneProvider;
+  modelId?: string;
+  fallbackReason?: string;
+}
+export interface CharacterVoiceModel {
+  sourceVideo: string;
+  /** The clean clips the combined recording was made from. */
+  references: string[];
+  seconds: number;
+  /** When that character spoke, in the source video. */
+  spans: Array<[number, number]>;
+  /** 'sample': the recording is copied. 'description': the backend takes no sample, so only the description is used. */
+  method: 'sample' | 'description';
+  fineTuned: false;
+  characterId?: string;
+  /** Given by a server that keeps registered voices; only meaningful for that server. */
+  remote?: { url: string; voiceId: string };
+}
 /** Backward-compatible name used by existing speaker-profile flows. */
 export type SpeakerVoiceProfile = VoiceProfile;
 export type TtsErrorCode = 'MODEL_MISSING'|'VRAM_INSUFFICIENT'|'WORKER_CRASHED'|'TIMEOUT'|'CANCELLED'|'REMOTE_UNAVAILABLE'|'UNKNOWN';
@@ -15,7 +68,7 @@ export interface TtsSynthesizeRequest {
   voiceProfile?: VoiceProfile; targetDurationMs?: number; fitMode?: 'pad-silence'|'trim-soft'|'tempo-stretch'; timeoutMs?: number;
   route?: CapabilityRoute;
 }
-export interface TtsSynthesizeResult { ok:boolean; filePath?:string; durationSec?:number; sampleRate?:number; provider?:TtsProviderId; device?:string; error?:string; errorCode?:TtsErrorCode; }
+export interface TtsSynthesizeResult extends CloneDiagnostics { ok:boolean; filePath?:string; durationSec?:number; sampleRate?:number; provider?:TtsProviderId; device?:string; error?:string; errorCode?:TtsErrorCode; }
 
 export interface TtsVoiceOption {
   id: string;
@@ -57,6 +110,36 @@ export const TTS_LANGUAGE_LABELS: Record<TtsLanguage, string> = {
   ko: 'Korean (한국어)',
   fr: 'French (Français)',
 };
+
+/** Selects the best built-in neural voice and pitch offset for a detected gender in the target TTS language. */
+export function defaultVoiceForGender(
+  gender: DetectedGender,
+  language: TtsLanguage = 'km',
+  rank = 0
+): { voiceId: string; pitchSemitones: number; designPrompt: string } {
+  const langVoices = TTS_VOICES.filter((v) => v.language === language);
+  const maleVoice = langVoices.find((v) => v.gender === 'male')?.id ?? 'km-KH-PisethNeural';
+  const femaleVoice = langVoices.find((v) => v.gender === 'female')?.id ?? 'km-KH-SreymomNeural';
+  if (gender === 'female') {
+    return {
+      voiceId: langVoices.filter((v) => v.gender === 'female')[rank]?.id ?? femaleVoice,
+      pitchSemitones: rank > 0 ? -2 : 0,
+      designPrompt: rank > 0 ? 'A mature woman, warm calm voice' : 'A young adult woman, clear warm voice',
+    };
+  }
+  if (gender === 'child') {
+    return {
+      voiceId: femaleVoice,
+      pitchSemitones: 3,
+      designPrompt: 'A young child, bright cheerful high-pitched voice',
+    };
+  }
+  return {
+    voiceId: langVoices.filter((v) => v.gender === 'male')[rank]?.id ?? maleVoice,
+    pitchSemitones: rank > 0 ? -2 : 0,
+    designPrompt: rank > 0 ? 'An older man, deep calm voice' : 'A young adult man, clear natural voice',
+  };
+}
 
 export interface TtsGenRequest {
   mode: 'tts';

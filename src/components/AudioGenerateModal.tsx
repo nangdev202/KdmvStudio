@@ -1,3 +1,6 @@
+import { profileFromModel, usable } from '../utils/voiceModels';
+import { useVoiceLibraryStore } from '../store/useVoiceLibraryStore';
+import { useT } from '../i18n';
 import { useMemo, useRef, useState } from 'react';
 import { AudioLines, Loader2, Mic, Music2, Play, Sparkles, Volume2 } from 'lucide-react';
 import { Modal } from './ui/Modal';
@@ -30,6 +33,7 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     [allClips]
   );
 
+  const tr = useT();
   const provider = useAiStore((s) => s.settings.voiceover);
   // VoxCPM2 speaks in its own voice: the Edge voice list, speed and pitch do not apply to it.
   const vox = provider !== 'edge_tts';
@@ -47,6 +51,13 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
   const [error, setError] = useState('');
   const [captionsToggle, setCaptionsToggle] = useState(true);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const projectModels = useProjectStore((s) => s.voiceModels);
+  const libraryModels = useVoiceLibraryStore((s) => s.models);
+  const models = Object.values({ ...libraryModels, ...projectModels }).filter(usable);
+  const [modelId, setModelId] = useState('');
+  const model = models.find((m) => m.id === modelId);
+  const voiceProfile = vox && model ? profileFromModel(model) : undefined;
 
   const voicesForLang = useMemo(() => TTS_VOICES.filter((v) => v.language === lang), [lang]);
 
@@ -70,7 +81,7 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     setPreviewing(true);
     setError('');
     try {
-      const result = await speakAndReport({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch });
+      const result = await speakAndReport({ mode: 'tts', text: sample, language: lang, voiceId: voice, speed, pitchSemitones: pitch, voiceProfile });
       previewAudioRef.current?.pause();
       const audio = new Audio(mediaUrl(result.filePath!));
       previewAudioRef.current = audio;
@@ -90,7 +101,7 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
     try {
       const result =
         mode === 'tts'
-          ? await speakAndReport({ mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch })
+          ? await speakAndReport({ mode, text, language: lang, voiceId: voice, speed, pitchSemitones: pitch, voiceProfile })
           : await window.kdmv.generateAudio({ mode, prompt, durationSec: duration, mood, role: mode });
       if (!result.ok || !result.filePath) throw new Error(result.error ?? 'No audio was made.');
       await useMediaStore.getState().importPaths([result.filePath]);
@@ -188,6 +199,19 @@ export function AudioGenerateModal({ onClose, initialMode = 'tts' }: { onClose: 
                     </label>
                   )}
                 </div>
+                {vox && models.length > 0 && (
+                  <label className="studio-field" style={{ marginTop: 10 }}>
+                    <span>{tr('Voice model')}</span>
+                    <select className="design-select" value={modelId} onChange={(e) => setModelId(e.target.value)}>
+                      <option value="">{tr('Voice from Settings')}</option>
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <textarea
                   className="text-words studio-textarea"
                   style={{ marginTop: 10 }}

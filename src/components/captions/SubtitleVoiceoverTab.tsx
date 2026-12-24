@@ -8,6 +8,7 @@ import { useMediaStore } from '../../store/useMediaStore';
 import {
   TTS_LANGUAGE_LABELS,
   TTS_VOICES,
+  type DetectedGender,
   type SubtitleAudioSyncMode,
   type SubtitleTtsItem,
   type SubtitleTtsItemResult,
@@ -54,6 +55,7 @@ export function SubtitleVoiceoverTab({ captions, targets, scope, onStatus, onCom
 
   const project = useProjectStore(projectKey);
   const chosen = useDubStore((s) => s.settings[project]);
+  const detectedSpeakers = useDubStore((s) => s.detectedSpeakers[project]);
   const timelineClips = useTimelineStore((s) => s.clips);
   const settings = effectiveSettings(timelineClips, chosen);
   const { textSource, language, voiceId, speakerVoices, speed, pitch, fitMode, minSpeed, maxSpeed } = settings;
@@ -379,27 +381,54 @@ export function SubtitleVoiceoverTab({ captions, targets, scope, onStatus, onCom
             <div className="studio-grid-2">
               {rows.map((sp) => {
                 const profile = speakerProfiles[sp];
+                const det = detectedSpeakers?.[sp];
+                const clipSample = activeCaptions.find((c) => c.speakerId === sp && c.detectedGender);
+                const detectedGender = det?.gender ?? clipSample?.detectedGender ?? 'unknown';
+                const detectedConf = det?.confidence ?? clipSample?.genderConfidence ?? 0;
+                const confBadge = detectedConf > 0 ? ` (${Math.round(detectedConf * 100)}%)` : '';
                 const name = sp === DEFAULT_SPEAKER ? 'Lines without a speaker' : `Speaker ${sp}`;
                 return (
                   <div className="studio-field" key={sp}>
-                    <span>{name}</span>
+                    <span>
+                      {name}
+                      {sp !== DEFAULT_SPEAKER && confBadge}
+                      {det?.manualOverride ? ` · ${tr('Manual override')}` : ''}
+                    </span>
                     {sp !== DEFAULT_SPEAKER && (
-                      <select
-                        className="design-select"
-                        aria-label={`${name} voice`}
-                        value={speakerVoices[sp] ?? ''}
-                        onChange={(e) => {
-                          change({ speakerVoices: { ...speakerVoices, [sp]: e.target.value } });
-                          if (profile) changeProfile(sp, { voiceId: e.target.value || voiceId });
-                        }}
-                      >
-                        <option value="">{tr("Default (")}{voicesForLang.find((v) => v.id === voiceId)?.label ?? voiceId})</option>
-                        {TTS_VOICES.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.label}
-                          </option>
-                        ))}
-                      </select>
+                      <>
+                        <select
+                          className="design-select"
+                          aria-label={`${name} gender`}
+                          value={detectedGender}
+                          onChange={(e) => {
+                            const nextGender = e.target.value as DetectedGender;
+                            useDubStore.getState().overrideSpeakerGender(project, sp, { gender: nextGender });
+                            const updatedVoice = useDubStore.getState().settings[project]?.speakerVoices[sp];
+                            if (profile && updatedVoice) changeProfile(sp, { voiceId: updatedVoice, gender: nextGender, manualOverride: true });
+                          }}
+                        >
+                          <option value="male">{tr('Male')}</option>
+                          <option value="female">{tr('Female')}</option>
+                          <option value="child">{tr('Child')}</option>
+                          <option value="unknown">{tr('Unknown')}</option>
+                        </select>
+                        <select
+                          className="design-select"
+                          aria-label={`${name} voice`}
+                          value={speakerVoices[sp] ?? ''}
+                          onChange={(e) => {
+                            useDubStore.getState().overrideSpeakerGender(project, sp, { voiceId: e.target.value });
+                            if (profile) changeProfile(sp, { voiceId: e.target.value || voiceId });
+                          }}
+                        >
+                          <option value="">{tr("Default (")}{voicesForLang.find((v) => v.id === voiceId)?.label ?? voiceId})</option>
+                          {TTS_VOICES.map((v) => (
+                            <option key={v.id} value={v.id}>
+                              {v.label}
+                            </option>
+                          ))}
+                        </select>
+                      </>
                     )}
                     {usesVoxCpm && (
                       <>

@@ -34,14 +34,26 @@ const fake = ({ hang = false } = {}) => ({
 });
 
 describe('audio clean-up', () => {
-  it('returns both stems and reports progress', async () => {
+  it('returns both stems at Demucs native 44.1kHz stereo and reports progress', async () => {
     const outDir = path.join(root, 'a');
     const seen = [];
-    const files = await run({ mode: 'stems', source: '/x/song.mp4', outDir }, (p) => seen.push(p), fake()).promise;
+    const spawnedArgs = [];
+    const baseFake = fake();
+    const trackingTools = {
+      ...baseFake,
+      spawn: (cmd, args) => {
+        spawnedArgs.push([cmd, args]);
+        return baseFake.spawn(cmd, args);
+      },
+    };
+    const files = await run({ mode: 'stems', source: '/x/song.mp4', outDir }, (p) => seen.push(p), trackingTools).promise;
     expect(files.map((f) => f.role)).toEqual(['vocals', 'music']);
     expect(files.every((f) => fs.existsSync(f.path))).toBe(true);
     expect(seen).toContain(55);
     expect(fs.readdirSync(outDir)).toHaveLength(2);
+    const ffmpegArgs = spawnedArgs.find(([cmd]) => cmd === 'ffmpeg')[1];
+    expect(ffmpegArgs[ffmpegArgs.indexOf('-ar') + 1]).toBe('44100');
+    expect(ffmpegArgs[ffmpegArgs.indexOf('-ac') + 1]).toBe('2');
   });
 
   it('leaves nothing behind when cancelled', async () => {
@@ -67,4 +79,25 @@ describe('bus routing matches the timeline badges', () => {
       }
     }
   });
+});
+
+it('reports missing Demucs weights without replacing the source', async () => {
+  const source = path.join(root, 'original.wav');
+  fs.writeFileSync(source, 'original');
+  const tools = fake();
+  const spawn = tools.spawn;
+  tools.spawn = (cmd, args) => {
+    if (cmd === 'ffmpeg') return spawn(cmd, args);
+    const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter() });
+    setTimeout(() => {
+      child.stderr.emit('data', 'download failed');
+      child.emit('close', 1);
+    }, 0);
+    return child;
+  };
+  const outDir = path.join(root, 'failed');
+  await expect(run({ mode: 'stems', source, outDir }, undefined, tools).promise)
+    .rejects.toThrow(/htdemucs weights.*download failed/);
+  expect(fs.readFileSync(source, 'utf8')).toBe('original');
+  expect(fs.readdirSync(outDir)).toEqual([]);
 });

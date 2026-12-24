@@ -10,13 +10,21 @@ import { useMediaStore } from '../store/useMediaStore';
 import { useProjectStore } from '../store/useProjectStore';
 import { useTimelineStore } from '../store/useTimelineStore';
 import { useTranslatorStore } from '../store/useTranslatorStore';
-import type { TtsProviderId } from '../types/audioGen';
+import type { DetectedSpeakerInfo, TtsProviderId } from '../types/audioGen';
 import type { PipelineAdapters, PipelineCue } from '../types/autoPipeline';
-import type { AsrLanguageCode, WhisperModelSize } from '../types/captionsPipeline';
+import type {
+  AsrLanguageCode,
+  ChunkingConfig,
+  TranscribeQcReport,
+  VadSensitivityConfig,
+  VocalIsolationMode,
+  WhisperModelSize,
+} from '../types/captionsPipeline';
 import type { TimelineClipState } from '../types/editor';
 import { providerChain } from '../utils/aiRouter';
 import { createPauseGate, isAbortError, runAutoPipeline } from '../utils/autoPipeline';
 import { hasKhmer, isCaption } from '../utils/captionEdit';
+import { enrichPipelineCues, type PipelineEnrichmentSummary } from '../utils/captionQc';
 import { cueHash, spokenText, syncState, targetMs, voiceFor, voiceProfileId, type VoiceContext } from '../utils/cueTiming';
 import { dubCues } from '../utils/dubbing';
 import { fixCaptionQc, segmentsToCaptions } from '../utils/khmerCaptions';
@@ -24,11 +32,37 @@ import { isLocalPath, mediaKind } from '../utils/media';
 import { voiceoverClipId } from '../utils/subtitleAudio';
 import { translateCaptions } from '../utils/translate';
 
-/** Clips whose sound can be transcribed. */
-export const speechSources = (clips: TimelineClipState[]) =>
-  clips.filter(
-    (c) => c.type !== 'text' && isLocalPath(c.src) && mediaKind(c.src) !== 'image' && !c.freeze && !c.reversed && !c.id.startsWith('vo-') && c.audioRole !== 'music' && c.audioRole !== 'sfx'
+/** Clips whose sound can be transcribed, deduplicating muted video twins left behind by `extractAudioFromClip`. */
+export const speechSources = (clips: TimelineClipState[]) => {
+  const eligible = clips.filter(
+    (c) =>
+      c.type !== 'text' &&
+      isLocalPath(c.src) &&
+      mediaKind(c.src) !== 'image' &&
+      !c.freeze &&
+      !c.reversed &&
+      !c.id.startsWith('vo-') &&
+      c.audioRole !== 'music' &&
+      c.audioRole !== 'sfx'
   );
+  const bySlice = new Map<string, TimelineClipState>();
+  for (const clip of eligible) {
+    const sig = `${clip.src}|${clip.startTime.toFixed(3)}|${clip.inPoint.toFixed(3)}|${clip.duration.toFixed(3)}`;
+    const prev = bySlice.get(sig);
+    if (!prev || ((prev.volume ?? 1) <= 0 && (clip.volume ?? 1) > 0)) {
+      bySlice.set(sig, clip);
+    }
+  }
+  return [...bySlice.values()].sort((a, b) => a.startTime - b.startTime);
+};
+
+/** Finds speech source clips that have zero overlapping cues in `cues` (e.g. newly added clips alongside captioned ones). */
+export function uncoveredSpeechSources(sources: TimelineClipState[], cues: PipelineCue[]): TimelineClipState[] {
+  if (!cues.length) return sources;
+  return sources.filter(
+    (clip) => !cues.some((cue) => cue.endSec > clip.startTime + 0.02 && cue.startSec < clip.startTime + clip.duration - 0.02)
+  );
+}
 
 /** What a caller may choose for one run; anything left out comes from the project and app settings. */
 export interface PipelineRunOptions {
@@ -39,12 +73,20 @@ export interface PipelineRunOptions {
   source?: TimelineClipState;
   sourceLanguage?: AsrLanguageCode;
   asrModel?: WhisperModelSize;
+  /** Enable Zero-Skip / High-Recall transcription mode (default: true). */
+  highRecall?: boolean;
+  vocalIsolation?: VocalIsolationMode;
+  trimSilence?: boolean;
+  vadConfig?: VadSensitivityConfig;
+  chunkConfig?: ChunkingConfig;
   voiceId?: string;
   speed?: number;
   provider?: string;
   /** Ids for newly heard lines, numbered from 1. */
   cueId?: (index: number) => string;
   onDetectedLanguage?: (language: string) => void;
+  onTranscribeQc?: (clipId: string, report: TranscribeQcReport) => void;
+  onEnrichment?: (summary: PipelineEnrichmentSummary) => void;
 }
 
 /** The part of the timeline a run works on. */
@@ -55,8 +97,14 @@ function scoped(clips: TimelineClipState[], source?: TimelineClipState) {
   return clips.filter((c) => !isCaption(c) || c.id.startsWith('vts-sub-') || over(c));
 }
 
-const cacheKey = (source?: TimelineClipState) =>
-  `${projectKey(useProjectStore.getState())}|${(source ? [source] : speechSources(useTimelineStore.getState().clips)).map((c) => `${c.src}@${c.inPoint}`).join()}`;
+const cacheKey = (options: Partial<PipelineRunOptions> = {}) => {
+  const sources = options.source ? [options.source] : speechSources(useTimelineStore.getState().clips);
+  const clipSig = sources
+    .map((c) => `${c.src}@${c.startTime.toFixed(3)}:${c.inPoint.toFixed(3)}+${c.duration.toFixed(3)}x${c.speed ?? 1}`)
+    .join();
+  const asrSig = `${options.sourceLanguage ?? 'auto'}:${options.asrModel ?? 'large-v3-turbo'}:hr=${options.highRecall ?? true}`;
+  return `${projectKey(useProjectStore.getState())}|${asrSig}|${clipSig}`;
+};
 
 function voiceContext(choice: Partial<PipelineRunOptions> = {}): VoiceContext {
   const project = projectKey(useProjectStore.getState());
@@ -78,8 +126,24 @@ function voiceContext(choice: Partial<PipelineRunOptions> = {}): VoiceContext {
 }
 
 const asClip = (cue: PipelineCue): TimelineClipState => ({
-  id: cue.cueId, trackId: '', type: 'text', src: '', name: cue.khmerText, startTime: cue.startSec, duration: cue.endSec - cue.startSec,
-  inPoint: 0, outPoint: cue.endSec - cue.startSec, transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 }, color: '', speakerId: cue.speakerId,
+  id: cue.cueId,
+  trackId: '',
+  type: 'text',
+  src: '',
+  name: cue.khmerText || cue.sourceText,
+  secondaryText: cue.khmerText && cue.sourceText && cue.sourceText !== cue.khmerText ? cue.sourceText : undefined,
+  startTime: cue.startSec,
+  duration: cue.endSec - cue.startSec,
+  inPoint: 0,
+  outPoint: cue.endSec - cue.startSec,
+  transform: { x: 0, y: 0, scale: 1, rotation: 0, opacity: 1 },
+  color: '',
+  captionWords: cue.words,
+  speakerId: cue.speakerId,
+  detectedGender: cue.gender,
+  genderConfidence: cue.genderConfidence,
+  speakerPitchHz: cue.pitchHz,
+  asrConfidence: cue.asrConfidence,
 });
 
 function contentHash(cue: PipelineCue, context: VoiceContext) {
@@ -92,6 +156,60 @@ function contentHash(cue: PipelineCue, context: VoiceContext) {
   });
 }
 
+/** Syncs enriched character gender detections and pre-mapped voices into DubStore, ProjectStore, and `context`. */
+export function applyPostTranscriptionEnrichment(
+  cues: PipelineCue[],
+  context: VoiceContext,
+  options: {
+    runKey?: string;
+    workerCharacters?: DetectedSpeakerInfo[];
+    sources?: TimelineClipState[];
+    onEnrichment?: (summary: PipelineEnrichmentSummary) => void;
+  } = {}
+): { cues: PipelineCue[]; summary: PipelineEnrichmentSummary } {
+  const project = projectKey(useProjectStore.getState());
+  const clipBoundsById = new Map(
+    (options.sources ?? []).map((c) => [c.id, { startTime: c.startTime, endTime: c.startTime + c.duration }])
+  );
+  const existingChars = Object.values(useDubStore.getState().detectedSpeakers[project] ?? {});
+  const mergedChars = [...existingChars];
+  for (const wc of options.workerCharacters ?? []) {
+    if (!mergedChars.some((c) => c.speakerId === wc.speakerId)) mergedChars.push(wc);
+  }
+
+  const enriched = enrichPipelineCues(cues, {
+    targetLanguage: context.settings.language,
+    provider: context.provider as TtsProviderId,
+    defaultVoiceId: context.settings.voiceId,
+    existingCharacters: mergedChars,
+    existingSpeakerVoices: context.settings.speakerVoices,
+    existingProfiles: useProjectStore.getState().speakerVoiceProfiles,
+    clipBoundsById,
+  });
+
+  if (enriched.characters.length > 0) {
+    useDubStore.getState().applyDetectedSpeakers(project, enriched.characters, context.settings.language);
+    const syncedVoices = useDubStore.getState().settings[project]?.speakerVoices ?? {};
+    context.settings = {
+      ...context.settings,
+      speakerVoices: { ...enriched.speakerVoices, ...syncedVoices },
+    };
+    const currentProfiles = useProjectStore.getState().speakerVoiceProfiles;
+    for (const [spId, prof] of Object.entries(enriched.speakerProfiles)) {
+      if (!currentProfiles[spId]) {
+        useProjectStore.getState().setSpeakerVoiceProfile(spId, prof);
+      }
+    }
+    context.profiles = useProjectStore.getState().speakerVoiceProfiles;
+  }
+
+  if (options.runKey) {
+    useAutoPipelineStore.getState().setEnrichment(options.runKey, enriched.summary);
+  }
+  options.onEnrichment?.(enriched.summary);
+  return { cues: enriched.cues, summary: enriched.summary };
+}
+
 /** Brings the cached cues up to date with the timeline: edits, deletions, undo and voiceovers made elsewhere. */
 export function refreshCues(cached: PipelineCue[], clips: TimelineClipState[], context: VoiceContext): PipelineCue[] {
   const captions = new Map(clips.filter(isCaption).map((c) => [c.id, c]));
@@ -101,11 +219,26 @@ export function refreshCues(cached: PipelineCue[], clips: TimelineClipState[], c
     const cue: PipelineCue = {
       cueId: clip.id,
       groupId: clip.groupId ?? old?.groupId ?? `group-${clip.id}`,
+      sourceClipId: old?.sourceClipId,
       startSec: clip.startTime,
       endSec: clip.startTime + clip.duration,
       sourceText: khmer ? clip.secondaryText ?? old?.sourceText ?? '' : clip.name,
       khmerText: khmer || (hasKhmer(clip.secondaryText ?? '') ? clip.secondaryText! : ''),
+      words: clip.captionWords ?? old?.words,
       speakerId: clip.speakerId,
+      gender: clip.detectedGender ?? old?.gender,
+      genderConfidence: clip.genderConfidence ?? old?.genderConfidence,
+      pitchHz: clip.speakerPitchHz ?? old?.pitchHz,
+      speaker: old?.speaker,
+      asrConfidence: clip.asrConfidence ?? old?.asrConfidence,
+      lowConfidence: old?.lowConfidence,
+      clippedWords: old?.clippedWords,
+      speakingRateCps: old?.speakingRateCps,
+      speakingRateWpm: old?.speakingRateWpm,
+      pauseBeforeSec: old?.pauseBeforeSec,
+      pauseAfterSec: old?.pauseAfterSec,
+      assignedVoiceId: old?.assignedVoiceId,
+      qcIssues: old?.qcIssues,
       status: khmer ? 'translated' : 'pending',
       wavPath: old?.wavPath,
       durationSec: old?.durationSec,
@@ -117,7 +250,13 @@ export function refreshCues(cached: PipelineCue[], clips: TimelineClipState[], c
     // a voiceover whose words and voice still match is not spoken again
     return syncState(clip, voice, context) === 'content'
       ? { ...cue, wavPath: undefined, contentHash: undefined }
-      : { ...cue, status: 'inserted', wavPath: voice.src, durationSec: voice.voiceRecipe?.sourceSec ?? voice.outPoint, contentHash: contentHash(cue, context) };
+      : {
+          ...cue,
+          status: 'inserted',
+          wavPath: voice.src,
+          durationSec: voice.voiceRecipe?.sourceSec ?? voice.outPoint,
+          contentHash: contentHash(cue, context),
+        };
   };
 
   if (!captions.size) {
@@ -136,33 +275,90 @@ function onAbort(signal: AbortSignal, stop: () => void) {
   return () => signal.removeEventListener('abort', stop);
 }
 
-export function createPipelineAdapters(options: PipelineRunOptions & { context: VoiceContext }): PipelineAdapters {
+export function createPipelineAdapters(
+  options: PipelineRunOptions & {
+    context: VoiceContext;
+    targetSources?: TimelineClipState[];
+    cueIndexOffset?: number;
+    runKey?: string;
+  }
+): PipelineAdapters {
   const { context } = options;
   const bridge = window.kdmv!;
   const requestId = `pipeline-${crypto.randomUUID()}`;
+  const highRecall = options.highRecall ?? true;
   return {
     transcribe: async (signal) => {
-      const sources = options.source ? [options.source] : speechSources(useTimelineStore.getState().clips);
+      const sources =
+        options.targetSources ?? (options.source ? [options.source] : speechSources(useTimelineStore.getState().clips));
       if (!sources.length) throw new Error('Put a video or audio clip on the timeline first.');
-      const cues: PipelineCue[] = [];
+      const rawCues: PipelineCue[] = [];
+      const collectedCharacters: DetectedSpeakerInfo[] = [];
+      const baseIndex = options.cueIndexOffset ?? 0;
+
       for (const clip of sources) {
         signal.throwIfAborted();
         const stop = onAbort(signal, () => void bridge.cancelKhmerTranscription(requestId));
-        const result = await bridge.transcribeKhmerKeepMix({ requestId, clipId: clip.id, sourcePath: clip.src, language: options.sourceLanguage ?? 'auto', model: options.asrModel ?? 'large-v3-turbo', preserveOriginalAudio: true, trimSilence: true }).finally(stop);
+        const result = await bridge
+          .transcribeKhmerKeepMix({
+            requestId,
+            clipId: clip.id,
+            sourcePath: clip.src,
+            language: options.sourceLanguage ?? 'auto',
+            model: options.asrModel ?? 'large-v3-turbo',
+            preserveOriginalAudio: true,
+            trimSilence: options.trimSilence ?? true,
+            highRecall,
+            vocalIsolation: options.vocalIsolation ?? 'auto',
+            vadConfig: options.vadConfig,
+            chunkConfig: options.chunkConfig,
+            readScreenText: !highRecall && useTranslatorStore.getState().settings.readScreenText !== false,
+          })
+          .finally(stop);
         signal.throwIfAborted();
         if (!result.ok) throw new Error(result.error ?? 'Transcription failed.');
         if (result.detectedLanguage) options.onDetectedLanguage?.(result.detectedLanguage);
-        const nextId = options.cueId && (() => options.cueId!(cues.length + 1 + made_.count++));
+        if (result.qcReport) options.onTranscribeQc?.(clip.id, result.qcReport);
+        if (result.characters?.length) collectedCharacters.push(...result.characters);
+
+        const slotBySpeaker = new Map((result.characters ?? []).map((c) => [c.speakerId, c.voiceSlot as PipelineCue['speaker']]));
+        const lowConfById = new Map((result.segments ?? []).map((s) => [s.id, Boolean(s.lowConfidence)]));
         const made_ = { count: 0 };
-        for (const made of segmentsToCaptions(clip, result.segments, nextId, 'auto')) {
+        const nextId = options.cueId && (() => options.cueId!(baseIndex + rawCues.length + 1 + made_.count++));
+        const mappedCaptions = segmentsToCaptions(clip, result.segments, nextId, 'auto');
+
+        mappedCaptions.forEach((made, segIdx) => {
           const khmer = hasKhmer(made.name);
-          cues.push({
-            cueId: made.id, groupId: `group-${made.id}`, startSec: made.startTime, endSec: made.startTime + made.duration,
-            sourceText: made.name, khmerText: khmer ? made.name : '', speakerId: made.speakerId, status: khmer ? 'translated' : 'pending',
+          const srcSeg = result.segments[segIdx];
+          rawCues.push({
+            cueId: made.id,
+            groupId: `group-${made.id}`,
+            sourceClipId: clip.id,
+            startSec: made.startTime,
+            endSec: made.startTime + made.duration,
+            sourceText: made.name,
+            khmerText: khmer ? made.name : '',
+            words: made.captionWords,
+            speakerId: made.speakerId,
+            speaker: made.speakerId ? slotBySpeaker.get(made.speakerId) : srcSeg?.speaker,
+            gender: made.detectedGender,
+            genderConfidence: made.genderConfidence,
+            pitchHz: made.speakerPitchHz,
+            asrConfidence: made.asrConfidence,
+            lowConfidence: srcSeg ? lowConfById.get(srcSeg.id) : undefined,
+            status: khmer ? 'translated' : 'pending',
           });
-        }
+        });
       }
-      return cues.sort((a, b) => a.startSec - b.startSec);
+
+      // Post-transcription enrichment pass: character gender, speaking rate/pauses, QC flagging, and TTS voice pre-mapping
+      const { cues } = applyPostTranscriptionEnrichment(rawCues, context, {
+        runKey: options.runKey,
+        workerCharacters: collectedCharacters,
+        sources,
+        onEnrichment: options.onEnrichment,
+      });
+      return cues;
     },
     translate: async (cues, signal) => {
       const translateId = `${requestId}-translate`;
@@ -181,17 +377,33 @@ export function createPipelineAdapters(options: PipelineRunOptions & { context: 
       ).finally(stop);
       return done;
     },
-    autoFix: options.qcAutoFix
-      ? (cues) => {
-          // only lines still to be placed; what is on the timeline is left to the QC card
-          const open = cues.filter((c) => c.status !== 'inserted' && c.khmerText);
-          const { patches } = fixCaptionQc(cues.filter((c) => c.khmerText).map(asClip), { ids: new Set(open.map((c) => c.cueId)) });
-          return cues.map((c) => {
-            const fix = patches.get(c.cueId);
-            return fix ? { ...c, khmerText: fix.name ?? c.khmerText, endSec: c.startSec + (fix.duration ?? c.endSec - c.startSec) } : c;
-          });
-        }
-      : undefined,
+    autoFix: (cues) => {
+      let working = cues;
+      if (options.qcAutoFix) {
+        // only lines still to be placed; what is on the timeline is left to the QC card
+        const open = working.filter((c) => c.status !== 'inserted' && (c.khmerText || c.sourceText));
+        const { patches } = fixCaptionQc(
+          working.filter((c) => c.khmerText || c.sourceText).map(asClip),
+          { ids: new Set(open.map((c) => c.cueId)) }
+        );
+        working = working.map((c) => {
+          const fix = patches.get(c.cueId);
+          if (!fix) return c;
+          return {
+            ...c,
+            ...(c.khmerText && fix.name ? { khmerText: fix.name } : {}),
+            endSec: c.startSec + (fix.duration ?? c.endSec - c.startSec),
+            words: fix.captionWords ?? c.words,
+          };
+        });
+      }
+      // Refresh speaking rate (Khmer CPS/WPM), pauses, and QC flags after translation & optional safe fix
+      return applyPostTranscriptionEnrichment(working, context, {
+        runKey: options.runKey,
+        sources: options.targetSources,
+        onEnrichment: options.onEnrichment,
+      }).cues;
+    },
     contentHash: (cue) => contentHash(cue, context),
     voice: async (cue, signal) => {
       const clip = asClip(cue);
@@ -200,22 +412,37 @@ export function createPipelineAdapters(options: PipelineRunOptions & { context: 
       const ttsId = `${requestId}-${cue.cueId}`;
       const stop = onAbort(signal, () => void bridge.cancelSubtitleAudio(ttsId));
       const [result] = await dubCues(
-        [{
-          speaker: cue.speakerId,
-          item: {
-            clipId: cue.cueId, text: spokenText(clip, 'primary'), voiceId: voiceFor(clip, context.settings), language: 'km',
-            speed: context.settings.speed, pitchSemitones: context.settings.pitch,
-            targetDurationMs: Math.round(clip.duration * 1000), fitMode: context.settings.fitMode,
+        [
+          {
+            speaker: cue.speakerId,
+            item: {
+              clipId: cue.cueId,
+              text: spokenText(clip, 'primary'),
+              voiceId: cue.assignedVoiceId || voiceFor(clip, context.settings),
+              language: 'km',
+              speed: context.settings.speed,
+              pitchSemitones: cue.gender === 'child' && context.settings.pitch === 0 ? 3 : context.settings.pitch,
+              targetDurationMs: Math.round(clip.duration * 1000),
+              fitMode: context.settings.fitMode,
+            },
           },
-        }],
+        ],
         {
-          chain: providerChain('voiceover', { preferred: context.provider as TtsProviderId, allowCloudFallback: ai.allowCloudFallback, fallbackOrder: ai.voiceFallbackOrder }) as TtsProviderId[],
+          chain: providerChain('voiceover', {
+            preferred: context.provider as TtsProviderId,
+            allowCloudFallback: ai.allowCloudFallback,
+            fallbackOrder: ai.voiceFallbackOrder,
+          }) as TtsProviderId[],
           profiles,
           onProfile: useProjectStore.getState().setSpeakerVoiceProfile,
           isCancelled: () => signal.aborted,
           generate: async (item) => {
             const project = useProjectStore.getState();
-            const batch = await bridge.generateSubtitlesAudio({ requestId: ttsId, items: [item], projectCacheId: project.filePath || project.title });
+            const batch = await bridge.generateSubtitlesAudio({
+              requestId: ttsId,
+              items: [item],
+              projectCacheId: project.filePath || project.title,
+            });
             return batch.items[0] ?? { clipId: item.clipId, ok: false, error: batch.error };
           },
         }
@@ -239,7 +466,12 @@ export function createPipelineAdapters(options: PipelineRunOptions & { context: 
       const clips = new Map(useTimelineStore.getState().clips.map((c) => [c.id, c]));
       return cues.map((cue) => {
         const placed = clips.get(cue.cueId)!;
-        const next = { ...cue, startSec: placed.startTime, endSec: placed.startTime + placed.duration };
+        const next = {
+          ...cue,
+          startSec: placed.startTime,
+          endSec: placed.startTime + placed.duration,
+          words: placed.captionWords ?? cue.words,
+        };
         return { ...next, contentHash: contentHash(next, context) };
       });
     },
@@ -253,7 +485,7 @@ export async function startAutoPipeline(options: PipelineRunOptions) {
   const store = useAutoPipelineStore.getState();
   if (store.running) return;
   if (!window.kdmv) return store.finish('failed', 'The one-click pipeline works only in the desktop app.');
-  const key = cacheKey(options.source);
+  const key = cacheKey(options);
   const failedBefore = new Set((store.cache[key] ?? []).filter((c) => c.status === 'failed').map((c) => c.cueId));
   if (options.onlyFailed && !failedBefore.size) return;
   controller = new AbortController();
@@ -264,11 +496,44 @@ export async function startAutoPipeline(options: PipelineRunOptions) {
   try {
     await useAiStore.getState().refresh();
     const context = voiceContext(options);
-    const cached = refreshCues(useAutoPipelineStore.getState().cache[key] ?? [], scoped(useTimelineStore.getState().clips, options.source), context);
+    const allSources = options.source ? [options.source] : speechSources(useTimelineStore.getState().clips);
+    let cached = refreshCues(
+      useAutoPipelineStore.getState().cache[key] ?? [],
+      scoped(useTimelineStore.getState().clips, options.source),
+      context
+    );
+
+    // Transcribe any newly added or uncovered speech clips instead of skipping them when earlier clips already have captions
+    if (cached.length > 0 && !options.onlyFailed) {
+      const missingClips = uncoveredSpeechSources(allSources, cached);
+      if (missingClips.length > 0) {
+        useAutoPipelineStore
+          .getState()
+          .setStage('transcribing', `Transcribing ${missingClips.length} uncovered clip${missingClips.length === 1 ? '' : 's'}…`);
+        const extraAdapters = createPipelineAdapters({
+          ...options,
+          context,
+          targetSources: missingClips,
+          cueIndexOffset: cached.length,
+          runKey: key,
+        });
+        const extraCues = await extraAdapters.transcribe(signal);
+        if (extraCues.length > 0) {
+          cached = [...cached, ...extraCues].sort((a, b) => a.startSec - b.startSec);
+        }
+      }
+      // Run post-transcription enrichment over existing/merged cues so gender, voices, speaking rate, and QC are always current
+      cached = applyPostTranscriptionEnrichment(cached, context, {
+        runKey: key,
+        sources: allSources,
+        onEnrichment: options.onEnrichment,
+      }).cues;
+    }
+
     useAutoPipelineStore.getState().setCues(key, cached);
     const cues = await runAutoPipeline(
       cached,
-      createPipelineAdapters({ ...options, context }),
+      createPipelineAdapters({ ...options, context, targetSources: allSources, runKey: key }),
       {
         signal,
         waitWhilePaused: () => gate.wait(signal),
@@ -286,20 +551,24 @@ export async function startAutoPipeline(options: PipelineRunOptions) {
     const cancelled = signal.aborted || isAbortError(error);
     useAutoPipelineStore.getState().finish(
       cancelled ? 'cancelled' : 'failed',
-      cancelled ? 'Cancelled. What was already made is kept for next time.' : `${error instanceof Error ? error.message : error} Nothing was changed on the timeline; finished work is kept.`
+      cancelled
+        ? 'Cancelled. What was already made is kept for next time.'
+        : `${error instanceof Error ? error.message : error} Nothing was changed on the timeline; finished work is kept.`
     );
   }
 }
 
 export function useAutoPipeline() {
-  const { stage, message, running, paused, cache, key } = useAutoPipelineStore();
+  const { stage, message, running, paused, cache, enrichment, key } = useAutoPipelineStore();
   const cues = cache[key] ?? [];
+  const enrichmentSummary = enrichment[key] ?? null;
   return {
     stage,
     message,
     running,
     paused,
     cues,
+    enrichment: enrichmentSummary,
     failedCount: cues.filter((c) => c.status === 'failed').length,
     start: (options: PipelineRunOptions) => startAutoPipeline(options),
     retryFailed: (options: PipelineRunOptions) => startAutoPipeline({ ...options, onlyFailed: true }),

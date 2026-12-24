@@ -14,7 +14,7 @@ export function CrashRecoveryModal() {
   return (
     <Modal title="Recover unsaved work" onClose={() => {}}>
       <div className="studio-stack">
-        <p className="muted">KdmvStudio did not close properly last time. Choose a version to bring back.</p>
+        <p className="muted">Kdmv Studio did not close properly last time. Choose a version to bring back.</p>
         <label className="studio-field">
           <span>Autosaved version</span>
           <select className="design-select" value={chosen} onChange={(e) => setChosen(Number(e.target.value))}>

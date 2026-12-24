@@ -1,3 +1,4 @@
+import { previewMusicGain, previewRole } from '../utils/audioDucking';
 import { useEffect, useRef, useState } from 'react';
 import { RotateCw } from 'lucide-react';
 import { useTimelineStore } from '../store/useTimelineStore';
@@ -11,13 +12,15 @@ import { EffectOverlays } from './preview/EffectOverlays';
 import { incoming } from '../utils/transitions';
 import { MaskGizmoOverlay } from './preview/MaskGizmoOverlay';
 import { CaptionText } from './preview/CaptionText';
+import { useCaptionScope } from '../store/useCaptionScope';
+import { placeClips, scopeIds, SNAP_DISTANCE } from '../utils/captionLayout';
 import { SafeZone } from './preview/SafeZone';
 import { LutOverlay } from './preview/LutOverlay';
 import { PreviewScopes } from './preview/PreviewScopes';
 import { loadLut } from '../utils/lutCache';
 import { mixLut, sampleLut } from '../utils/cubeLut';
 
-type Gesture = { id: string; mode: 'move' | 'resize' | 'rotate'; sx: number; sy: number; x: number; y: number; scale: number; rotation: number };
+type Gesture = { id: string; mode: 'move' | 'resize' | 'rotate'; sx: number; sy: number; x: number; y: number; scale: number; rotation: number; base: ReturnType<typeof useTimelineStore.getState> };
 
 const FILTER_CSS: Record<string, string> = {
   none: '',
@@ -49,7 +52,8 @@ export function PreviewCanvas({
   const clips = useTimelineStore((s) => s.clips);
   const selected = useTimelineStore((s) => s.selectedClipId);
   const select = useTimelineStore((s) => s.selectClip);
-  const update = useTimelineStore((s) => s.updateTransform);
+  const commitPreview = useTimelineStore((s) => s.commitPreview);
+  const [guide, setGuide] = useState({ x: false, y: false });
   const g = useRef<Gesture | null>(null);
   const tracks = useTimelineStore((s) => s.tracks);
   const track = (id: string) => tracks.find((t) => t.id === id);
@@ -98,7 +102,17 @@ export function PreviewCanvas({
     .filter((c) => c.type !== 'audio' && c.type !== 'effect' && !track(c.trackId)?.hidden)
     .sort((a, b) => layer(a) - layer(b) || a.startTime - b.startTime);
 
-  const audioClips = clips.filter((c) => c.type === 'audio' && isMediaSource(c.src));
+  const ducking = useTimelineStore(s => s.autoDucking);
+  const gain = previewMusicGain(clips, tracks, currentTime, ducking);
+  const previewClip = (c: TimelineClipState) => gain < 1 && previewRole(c, tracks) === 'music'
+    ? { ...c, volume: (c.volume ?? 1) * gain } : c;
+  const audioClips = clips.flatMap((c): TimelineClipState[] => {
+    if (c.dialogueMuted) {
+      if (c.dialogueStems?.source !== c.src || c.freeze || (c.type !== 'audio' && track(c.trackId)?.hidden)) return [];
+      return [{ ...c, type: 'audio', src: c.dialogueStems.music, audioRole: 'music' }];
+    }
+    return c.type === 'audio' && isMediaSource(c.src) ? [c] : [];
+  });
 
   const transitionState = (c: TimelineClipState) => {
     let opacity = 1;
@@ -139,7 +153,14 @@ export function PreviewCanvas({
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     select(c.id);
-    g.current = { id: c.id, mode, sx: e.clientX, sy: e.clientY, x: c.transform.x, y: c.transform.y, scale: c.transform.scale, rotation: c.transform.rotation };
+    g.current = { id: c.id, mode, sx: e.clientX, sy: e.clientY, x: c.transform.x, y: c.transform.y, scale: c.transform.scale, rotation: c.transform.rotation, base: useTimelineStore.getState() };
+  };
+
+  const finish = () => {
+    // the whole drag is one undo step
+    if (g.current) commitPreview(g.current.base);
+    g.current = null;
+    setGuide({ x: false, y: false });
   };
 
   const move = (e: React.PointerEvent) => {
@@ -149,9 +170,23 @@ export function PreviewCanvas({
     const unit = 1080 / Math.min(box.width, box.height);
     const dx = e.clientX - a.sx;
     const dy = e.clientY - a.sy;
-    if (a.mode === 'move') update(a.id, { x: Math.round(a.x + dx * unit), y: Math.round(a.y + dy * unit) });
-    if (a.mode === 'resize') update(a.id, { scale: Math.max(0.15, Math.min(4, a.scale + dy / 160 - dx / 320)) });
-    if (a.mode === 'rotate') update(a.id, { rotation: a.rotation + dx / 2 });
+    const show = (clips: TimelineClipState[]) => useTimelineStore.setState({ clips });
+    const change = (patch: Partial<TimelineClipState['transform']>) =>
+      show(a.base.clips.map((c) => (c.id === a.id ? { ...c, transform: { ...c.transform, ...patch } } : c)));
+    if (a.mode === 'move') {
+      if (!dx && !dy) return;
+      let x = Math.round(a.x + dx * unit);
+      let y = Math.round(a.y + dy * unit);
+      const onX = Math.abs(x) <= SNAP_DISTANCE;
+      const onY = Math.abs(y) <= SNAP_DISTANCE;
+      if (onX) x = 0;
+      if (onY) y = 0;
+      setGuide({ x: onX, y: onY });
+      const locked = new Set(a.base.tracks.filter((t) => t.locked).map((t) => t.id));
+      show(placeClips(a.base.clips, scopeIds(a.base.clips, a.id, useCaptionScope.getState().all, locked), { x, y }));
+    }
+    if (a.mode === 'resize') change({ scale: Math.max(0.15, Math.min(4, a.scale + dy / 160 - dx / 320)) });
+    if (a.mode === 'rotate') change({ rotation: a.rotation + dx / 2 });
   };
 
   const renderLayer = (c: TimelineClipState) => {
@@ -216,11 +251,11 @@ export function PreviewCanvas({
         {isMedia ? (
           <div className="media-fx" style={{ transform: c.mirror ? 'scaleX(-1)' : undefined }}>
             <VisualMedia
-              clip={c}
+              clip={previewClip(c)}
               time={Math.max(c.startTime, Math.min(currentTime, c.startTime + c.duration - 0.03))}
               playing={playing}
               active={isActive}
-              muted={masterMuted || !!track(c.trackId)?.muted}
+              muted={!!c.dialogueMuted || masterMuted || !!track(c.trackId)?.muted}
               playbackSpeed={playbackSpeed}
             />
             {(c.lut || layerLuts.length > 0 || key?.enabled || mask) && (
@@ -252,8 +287,8 @@ export function PreviewCanvas({
         width: `min(92cqw, calc(88cqh * ${ratio.replace(':', '/')}), 782px)`,
       }}
       onPointerMove={move}
-      onPointerUp={() => (g.current = null)}
-      onPointerCancel={() => (g.current = null)}
+      onPointerUp={finish}
+      onPointerCancel={finish}
     >
       <div className={`canvas-backdrop ${clips.length > 0 ? 'has-clips' : ''}`}>
         {clips.length === 0 && (
@@ -271,7 +306,7 @@ export function PreviewCanvas({
       {audioClips.map((c) => (
         <AudioMedia
           key={c.id}
-          clip={c}
+          clip={previewClip(c)}
           time={currentTime}
           playing={playing}
           active={currentIds.has(c.id)}
@@ -279,7 +314,9 @@ export function PreviewCanvas({
           playbackSpeed={playbackSpeed}
         />
       ))}
-      <div className="watermark">KdmvStudio</div>
+      {guide.x && <i className="snap-guide snap-guide-x" />}
+      {guide.y && <i className="snap-guide snap-guide-y" />}
+      <div className="watermark">Kdmv Studio</div>
       <SafeZone ratio={ratio} />
       <PreviewScopes />
       {selected && <MaskGizmoOverlay clipId={selected} />}

@@ -30,3 +30,28 @@ export function unmarkedMusicIds(tracks: TimelineTrack[], clips: TimelineClipSta
     })
     .map((clip) => clip.id);
 }
+
+export function previewRole(c: TimelineClipState, tracks: TimelineTrack[]) {
+  if (c.dialogueMuted) return 'music';
+  if (c.audioRole) return c.audioRole;
+  const track = tracks.find(t => t.id === c.trackId);
+  return track && classifyAudioRole(track, c as unknown as Parameters<typeof classifyAudioRole>[1]);
+}
+
+// Preview estimates speech activity from clip boundaries. FFmpeg uses the actual signal.
+export function previewMusicGain(clips: TimelineClipState[], tracks: TimelineTrack[], time: number,
+  settings: { enabled: boolean; duckDb: number; attackMs: number; releaseMs: number }) {
+  if (!settings.enabled) return 1;
+  let level = 0;
+  for (const c of clips) {
+    const local = time - c.startTime;
+    if (local < 0 || local > c.duration + settings.releaseMs / 1000 || c.freeze || c.reversed ||
+        c.volume === 0 || c.type === 'text' || c.type === 'effect' || previewRole(c, tracks) !== 'dialogue') continue;
+    const track = tracks.find(t => t.id === c.trackId);
+    if (track?.muted || (c.type !== 'audio' && track?.hidden)) continue;
+    const attack = Math.min(1, Math.min(local, c.duration) * 1000 / Math.max(1, settings.attackMs));
+    const release = Math.max(0, local - c.duration) * 1000 / Math.max(1, settings.releaseMs);
+    level = Math.max(level, attack * (1 - release));
+  }
+  return 10 ** (-Math.min(15, Math.abs(settings.duckDb)) * level / 20);
+}

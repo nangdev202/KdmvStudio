@@ -6,7 +6,7 @@ import type { TimelineClipState, VideoEffectConfig } from './editor';
 import type { TextStyleConfig } from './timeline';
 import type { VoiceProfile } from './audioGen';
 export interface GlossaryTerm { source: string; translation: string; }
-export interface ProjectState { tracks:any[]; clips:TimelineClipState[]; title?:string; media?:import('../store/useMediaStore').MediaItem[]; aspectRatio?:import('./editor').AspectRatio; beatMarkers?:number[]; speakerVoiceProfiles?: Record<string, VoiceProfile>; glossary?: GlossaryTerm[]; markers?: import('./editor').TimelineMarker[]; sequences?: import('./editor').SavedSequence[]; }
+export interface ProjectState { tracks:any[]; clips:TimelineClipState[]; title?:string; media?:import('../store/useMediaStore').MediaItem[]; aspectRatio?:import('./editor').AspectRatio; beatMarkers?:number[]; speakerVoiceProfiles?: Record<string, VoiceProfile>; glossary?: GlossaryTerm[]; markers?: import('./editor').TimelineMarker[]; sequences?: import('./editor').SavedSequence[]; voiceModels?: Record<string, import('./voiceModel').VoiceModelRecord>; }
 export interface CustomEffectPreset { id:string; name:string; effects:Omit<VideoEffectConfig,'id'>[]; }
 
 export type CaptionPresetApplyTarget = 'selected' | 'all-subtitles';

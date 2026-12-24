@@ -1,4 +1,5 @@
-/** Copies a subtitle edited on the timeline back to its Translate line, so the next sync does not undo the edit. */
+/** Copies a subtitle edited on the timeline back to its Translate line, including character/speaker metadata, so the next sync does not undo the edit. */
+import type { DetectedGender } from '../types/audioGen';
 import type { TimelineClipState } from '../types/editor';
 import type { TranslatorSegment } from '../types/translator';
 
@@ -9,6 +10,8 @@ export interface SubtitleEdit {
   khmerText?: string;
   originalText?: string;
   time?: [number, number];
+  speakerId?: string | null;
+  gender?: DetectedGender;
 }
 
 const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
@@ -16,13 +19,20 @@ const near = (a: number, b: number) => Math.abs(a - b) < 0.02;
 export function subtitleEdit(
   before: TimelineClipState[],
   after: TimelineClipState[],
-  segments: TranslatorSegment[],
+  segments: TranslatorSegment[]
 ): SubtitleEdit | null {
   const old = new Map(before.filter((c) => c.id.startsWith(PREFIX)).map((c) => [c.id, c]));
   const changed = after.filter((next) => {
     const prev = old.get(next.id);
-    return prev && (prev.name !== next.name || prev.secondaryText !== next.secondaryText
-      || prev.startTime !== next.startTime || prev.duration !== next.duration);
+    return (
+      prev &&
+      (prev.name !== next.name ||
+        prev.secondaryText !== next.secondaryText ||
+        prev.startTime !== next.startTime ||
+        prev.duration !== next.duration ||
+        prev.speakerId !== next.speakerId ||
+        prev.detectedGender !== next.detectedGender)
+    );
   });
   // Many at once means a project was loaded or the timeline was cut, not that one subtitle was edited.
   if (changed.length !== 1) return null;
@@ -47,6 +57,12 @@ export function subtitleEdit(
   if (moved && near(prev.startTime, segment.startSec) && near(prev.startTime + prev.duration, segment.endSec)) {
     edit.time = [next.startTime, next.startTime + next.duration];
   }
+  if (next.speakerId !== prev.speakerId && (prev.speakerId ?? undefined) === (segment.speakerId ?? undefined)) {
+    edit.speakerId = next.speakerId ?? null;
+  }
+  if (next.detectedGender !== prev.detectedGender && (prev.detectedGender ?? undefined) === (segment.gender ?? undefined)) {
+    edit.gender = next.detectedGender ?? 'unknown';
+  }
   return Object.keys(edit).length > 1 ? edit : null;
 }
 
@@ -59,6 +75,10 @@ interface Lines {
     updateKhmerText: (index: number, text: string) => void;
     updateOriginalText: (index: number, text: string) => void;
     updateSegmentTime: (index: number, start: number, end: number) => void;
+    setSegmentSpeakerMeta?: (
+      index: number,
+      patch: { speakerId?: string; gender?: DetectedGender }
+    ) => void;
   };
 }
 
@@ -70,5 +90,11 @@ export function attachSubtitleWriteback(timeline: Timeline, lines: Lines) {
     if (edit.khmerText !== undefined) lines.getState().updateKhmerText(edit.index, edit.khmerText);
     if (edit.originalText !== undefined) lines.getState().updateOriginalText(edit.index, edit.originalText);
     if (edit.time) lines.getState().updateSegmentTime(edit.index, ...edit.time);
+    if ('speakerId' in edit || edit.gender !== undefined) {
+      lines.getState().setSegmentSpeakerMeta?.(edit.index, {
+        ...('speakerId' in edit ? { speakerId: edit.speakerId ?? undefined } : {}),
+        ...(edit.gender !== undefined ? { gender: edit.gender } : {}),
+      });
+    }
   });
 }

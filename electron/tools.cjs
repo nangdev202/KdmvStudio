@@ -1,5 +1,6 @@
 // Finds the external programs (Python, FFmpeg, ffprobe) the studio workers run.
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const root = path.join(__dirname, '..');
 
@@ -61,7 +62,19 @@ function ffprobeBinary() {
   return findExecutable('FFPROBE_PATH', 'ffprobe');
 }
 
+/**
+ * Runs a heavy child below normal priority, so the editor stays responsive while every core is busy. On an idle
+ * computer it is just as fast. Programs it starts inherit the priority.
+ */
+function background(child) {
+  try {
+    if (child?.pid) os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {}
+  return child;
+}
+
 module.exports = {
+  background,
   pythonBinary,
   ownPython,
   setManagedEnv,

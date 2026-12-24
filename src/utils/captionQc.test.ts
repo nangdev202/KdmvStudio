@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { joinPieces, lockTerms, restoreTerms, splitByTerms } from '../../electron/glossary';
 import { translateSubtitlesBatch } from '../../electron/translateSubtitles';
 import { generateAssSubtitles } from './assSubtitles';
-import { inspectCaptionQc, khmerSafeLineBreaks } from './khmerCaptions';
+import { enrichPipelineCues, fixCaptionQc, inspectCaptionQc, khmerSafeLineBreaks } from './captionQc';
 
 const caption = (id: string, startTime: number, duration: number, name: string): any => ({
   id, type: 'text', trackId: 'text-1', src: '', name, startTime, duration, transform: { x: 0, y: 0 },
@@ -71,5 +71,81 @@ describe('ASS highlight styles', () => {
   it('keeps pauses and does not add spaces inside Khmer text', () => {
     const khmer = { ...caption('b', 0, 3, 'ភាសាខ្មែរ'), textStyle: { karaokeHighlight: true }, captionWords: [{ word: 'ភាសា', start: 0, end: 1 }, { word: 'ខ្មែរ', start: 1.5, end: 2 }] };
     expect(generateAssSubtitles({ clips: [khmer] })).toContain('{\\kf100}ភាសា{\\k50}{\\kf50}ខ្មែរ');
+  });
+});
+
+describe('post-transcription enrichment & low-confidence / clipped-word QC', () => {
+  it('flags low-confidence and clipped-word segments and safely lengthens clipped trailing words', () => {
+    const c1 = {
+      ...caption('low', 0, 2, 'សួស្តីបងប្អូន'),
+      inPoint: 0,
+      outPoint: 2,
+      asrConfidence: 0.31,
+      captionWords: [
+        { word: 'សួស្តី', start: 0.1, end: 0.9 },
+        { word: 'បងប្អូន', start: 1.0, end: 2.35 }, // extends past end (2.0s)
+      ],
+    };
+    const issues = inspectCaptionQc([c1]);
+    expect(issues.map((i) => i.code)).toEqual(['low-confidence', 'clipped-words']);
+
+    const { captions } = fixCaptionQc([c1]);
+    expect(captions[0].duration).toBeCloseTo(2.35, 2);
+  });
+
+  it('estimates speaking rate, pauses, QC flags, and pre-maps Khmer neural voices per detected character', () => {
+    const { cues, speakerVoices, speakerProfiles, summary } = enrichPipelineCues(
+      [
+        {
+          cueId: 'cue-1',
+          groupId: 'g-1',
+          startSec: 0.5,
+          endSec: 2.5,
+          sourceText: 'Hello everyone',
+          khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា',
+          speakerId: 'SPEAKER_01',
+          gender: 'male',
+          genderConfidence: 0.9,
+          asrConfidence: 0.88,
+          status: 'translated',
+        },
+        {
+          cueId: 'cue-2',
+          groupId: 'g-2',
+          startSec: 3.1,
+          endSec: 5.1,
+          sourceText: 'Welcome back',
+          khmerText: 'សូមស្វាគមន៍ការត្រឡប់មកវិញ',
+          speakerId: 'SPEAKER_02',
+          gender: 'female',
+          genderConfidence: 0.93,
+          asrConfidence: 0.34,
+          words: [
+            { word: 'សូមស្វាគមន៍', start: 3.1, end: 3.12 }, // squashed 20ms clipped onset word
+            { word: 'ការត្រឡប់មកវិញ', start: 3.2, end: 5.0 },
+          ],
+          status: 'translated',
+        },
+      ],
+      { targetLanguage: 'km', provider: 'voxcpm2_local' }
+    );
+
+    expect(speakerVoices).toEqual({
+      SPEAKER_01: 'km-KH-PisethNeural',
+      SPEAKER_02: 'km-KH-SreymomNeural',
+    });
+    expect(speakerProfiles.SPEAKER_02.mode).toBe('design');
+    expect(cues[0].assignedVoiceId).toBe('km-KH-PisethNeural');
+    expect(cues[1].assignedVoiceId).toBe('km-KH-SreymomNeural');
+    expect(cues[0].pauseAfterSec).toBeCloseTo(0.6, 2);
+    expect(cues[1].pauseBeforeSec).toBeCloseTo(0.6, 2);
+    // Khmer grapheme boundaries vary across ICU versions. Check the actual two-second rate.
+    const segments = new Intl.Segmenter('km', { granularity: 'grapheme' }).segment(cues[0].khmerText!);
+    expect(cues[0].speakingRateCps).toBe(Array.from(segments).length / 2);
+    expect(cues[1].lowConfidence).toBe(true);
+    expect(cues[1].clippedWords).toBe(true);
+    expect(summary.lowConfidenceCount).toBe(1);
+    expect(summary.clippedWordCount).toBe(1);
+    expect(summary.qcIssues.map((i) => i.code)).toEqual(expect.arrayContaining(['low-confidence', 'clipped-words']));
   });
 });

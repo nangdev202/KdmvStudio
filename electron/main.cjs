@@ -7,13 +7,17 @@ const path = require('path');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const { exportTimeline, unsupported, measureLoudness } = require('./ffmpegExport.cjs');
-const { createTtsProviders, generateAudioAsset, generateSubtitlesAudioBatch, synthesizeTts, cancelLocalTts, resolveTtsWorkerPath } = require('./audioGenerate.ts');
+const { createTtsProviders, generateAudioAsset, generateSubtitlesAudioBatch, synthesizeTts, cancelLocalTts, releaseLocalTts, setLocalVoiceHook, resolveTtsWorkerPath, localCloneHealth } = require('./audioGenerate.ts');
+const { checkRemoteVoice, registerRemoteVoice } = require('./voxcpmRemote.ts');
 const { translateSubtitlesBatch } = require('./translateSubtitles.ts');
 const { transcribeKhmerKeepMix } = require('./khmerTranscribe.ts');
 const mediaIo = require('./mediaIo.cjs');
 const tools = require('./tools.cjs');
 const translatorStudio = require('./translatorStudio.cjs');
-const { getDeviceProfile } = require('./deviceProfile.cjs');
+// only one copy of the voice model at a time
+translatorStudio.setVoiceStartHook(releaseLocalTts);
+setLocalVoiceHook(translatorStudio.releaseIdleVoice);
+const { detectDevice } = require('./deviceProfile.cjs');
 
 // Enable hardware GPU video decoding & compositing for smooth 60fps timeline playback
 app.commandLine.appendSwitch('enable-gpu-rasterization');
@@ -46,7 +50,40 @@ const voxPython = () => {
   return chosen && fs.existsSync(chosen) ? chosen : tools.pythonBinary();
 };
 const ttsProviders = () =>
-  createTtsProviders({ pythonBinary: tools.pythonBinary(), voxPythonBinary: voxPython(),workerPath: resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER, tools.script('tts_worker.py')), ...ai.ttsOptions() });
+  createTtsProviders({ pythonBinary: tools.pythonBinary(), voxPythonBinary: voxPython(),workerPath: resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER, tools.script('tts_worker.py')), cloneWorkerPath: tools.script('voice_clone_worker.py'), ...ai.ttsOptions() });
+ipcMain.handle('voice-clone:health', async () => {
+  const options = ai.ttsOptions();
+  const [remote, local] = await Promise.all([
+    checkRemoteVoice({ url: options.remoteUrl, key: options.remoteKey, type: options.remoteType }),
+    localCloneHealth(voxPython(), tools.script('voice_clone_worker.py'), options).catch((error) => ({ ok: false, error: error.message, engines: [] })),
+  ]);
+  return { remote, local };
+});
+const voiceLibrary = require('./voiceLibrary.cjs');
+ipcMain.handle('voice-library:keep', (_event, voice) => voiceLibrary.keepVoice(app.getPath('userData'), voice));
+ipcMain.handle('voice-library:remove', (_event, id) => voiceLibrary.removeVoice(app.getPath('userData'), id));
+ipcMain.handle('voice-clone:register', async (_event, voice) => {
+  const options = ai.ttsOptions();
+  try {
+    // a file trained for this character is a model already
+    if (options.localCloneEngine === 'rvc' && options.rvcModelsDir && /^[A-Za-z0-9_-]+$/.test(voice.characterId)) {
+      const trained = path.join(options.rvcModelsDir, `${voice.characterId}.pth`);
+      if (fs.existsSync(trained)) return { ok: true, method: 'registered', voiceId: trained, note: 'Using the trained RVC model.' };
+    }
+    // the clips' own manifest says how they were picked
+    let manifest;
+    try {
+      const all = JSON.parse(fs.readFileSync(path.join(path.dirname(voice.clips[0]), 'manifest.json'), 'utf8'));
+      manifest = all.characters.find((c) => c.speakerId === voice.characterId);
+    } catch {}
+    const result = await registerRemoteVoice({ url: options.remoteUrl, key: options.remoteKey, type: options.remoteType }, { ...voice, manifest });
+    console.log(`[voice-clone] registered ${voice.characterId}: ${result.method}`);
+    return { ok: true, url: options.remoteUrl, ...result };
+  } catch (error) {
+    console.warn(`[voice-clone] could not register ${voice.characterId}: ${error.message}`);
+    return { ok: false, error: error.message };
+  }
+});
 
 ipcMain.handle('cutout:save', (_e, data) => {
   const folder = path.join(app.getPath('userData'), 'cutouts');
@@ -73,7 +110,9 @@ ipcMain.handle('setup:install', (event, id) =>
     if (!event.sender.isDestroyed()) event.sender.send('setup:progress', line);
   })
 );
-ipcMain.handle('system:device-profile', (_e, forceRefresh = false) => getDeviceProfile(Boolean(forceRefresh)));
+ipcMain.handle('system:device-profile', (_e, forceRefresh = false) => detectDevice(Boolean(forceRefresh)));
+// probed in the background at start, so the first export or proxy does not wait for it
+void detectDevice();
 ipcMain.handle('project:open-path', (_e, filePath) => {
   if (!/\.capproj$/i.test(filePath)) throw new Error('Not a project file.');
   return require('./projectIo.cjs').read(filePath);
@@ -109,7 +148,7 @@ ipcMain.handle('audio:generate-from-subtitles', async (event, req) => {
 });
 ipcMain.handle('audio:cancel-subtitles',(_event,requestId)=>{subtitleAudioJobs.get(String(requestId))?.abort();return {ok:true};});
 ipcMain.handle('audio:tts-health', async () => {
-  const device = await getDeviceProfile(true);
+  const device = await detectDevice();
   const providers = ttsProviders();
   const local = await providers.voxcpm2_local.health();
   return { ...local, deviceProfile: device, remoteConfigured: Boolean(ai.ttsOptions().remoteUrl) };
@@ -117,16 +156,16 @@ ipcMain.handle('audio:tts-health', async () => {
 ipcMain.handle('audio:tts-cancel', () => { cancelLocalTts(); return {ok:true}; });
 const ttsRequests=new Map();
 async function ttsHealth(){
-  const deviceProfile=await getDeviceProfile(true);const providers=ttsProviders();
+  const deviceProfile=await detectDevice();const providers=ttsProviders();
   const local=await providers.voxcpm2_local.health();
   return {...local,deviceProfile,remoteConfigured:Boolean(ai.ttsOptions().remoteUrl)};
 }
 ipcMain.handle('tts:health', ttsHealth);
-require('./diagnostics.cjs').registerDiagnostics({ app, ipcMain, dialog, BrowserWindow, ttsHealth, deviceProfile: () => getDeviceProfile() });
+require('./diagnostics.cjs').registerDiagnostics({ app, ipcMain, dialog, BrowserWindow, ttsHealth, deviceProfile: () => detectDevice() });
 ipcMain.handle('tts:synthesize', async(event,req)=>{
   const requestId=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();ttsRequests.set(requestId,controller);
   // The local model loads on first use and is slow on a small GPU, so it gets much longer.
-  const local=(req.provider||ai.getSettings().routes.tts.primaryProvider)==='voxcpm2_local';
+  const local=Boolean(req.voiceProfile?.character)||(req.provider||ai.getSettings().routes.tts.primaryProvider)==='voxcpm2_local';
   const timeoutMs=local?900000:Math.max(5000,Math.min(600000,Number(req.timeoutMs)||ai.ttsOptions().timeoutMs||120000));let timedOut=false;
   const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeoutMs);
   try{const settings=ai.getSettings();const route=req.route||{...settings.routes.tts,primaryProvider:req.provider||settings.routes.tts.primaryProvider,fallbackOrder:settings.routes.tts.fallbackOrder};const cfg={outputDir:path.join(app.getPath('userData'),'generated-audio'),pythonBinary:tools.pythonBinary(),ttsScriptPath:resolveTtsWorkerPath(process.env.KDMV_TTS_WORKER,tools.script('tts_worker.py')),setupHint:tools.SETUP,providers:ttsProviders()};const result=await synthesizeTts({...req,route},cfg,controller.signal);return timedOut?{...result,ok:false,error:'TTS synthesis timed out.',errorCode:'TIMEOUT'}:result;}
@@ -138,17 +177,50 @@ ipcMain.handle('audio:pick-voice-reference', async (event) => {
   return result.canceled ? null : result.filePaths[0];
 });
 const captionJobs=new Map();
+ipcMain.handle('captions:export-references', async (event, { job, assignments }) => {
+  if (!/^characters-[a-zA-Z0-9]{6}$/.test(job) || !Array.isArray(assignments))
+    throw new Error('Invalid character review.');
+  const transcript = path.join(app.getPath('temp'), 'kdmv-caption-jobs', job, 'captions.json');
+  if (!fs.existsSync(transcript)) throw new Error('This review expired. Analyze the source again.');
+  const picked = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+    title: 'Choose where to save character references', properties: ['openDirectory', 'createDirectory'],
+  });
+  if (picked.canceled) return null;
+  const folder = fs.mkdtempSync(path.join(picked.filePaths[0], 'Character-References-'));
+  try {
+    const profiles = await new Promise((resolve, reject) => {
+      const child = spawn(tools.pythonBinary(), [tools.script('character_references.py'), transcript, folder]);
+      let output = '', error = '';
+      child.stdout.on('data', data => { output += data; });
+      child.stderr.on('data', data => { error = (error + data).slice(-1200); });
+      child.on('error', reject);
+      child.stdin.on('error', reject);
+      child.on('close', code => {
+        if (code !== 0) return reject(new Error(error.trim() || 'Reference export failed.'));
+        try { resolve(JSON.parse(output)); } catch (e) { reject(e); }
+      });
+      child.stdin.end(JSON.stringify(assignments));
+    });
+    return { folder, profiles };
+  } catch (error) {
+    fs.rmSync(folder, { recursive: true, force: true });
+    throw error;
+  }
+});
 ipcMain.handle('captions:translate', async (_event, req) => {
   const id=String(req.requestId||`translate-${Date.now()}`);const controller=new AbortController();captionJobs.set(id,controller);
   try{const [request,fetchImpl]=ai.translateArgs({...req,signal:controller.signal});return await translateSubtitlesBatch(request,fetchImpl);}finally{captionJobs.delete(id);}
 });
 ipcMain.handle('captions:transcribe-khmer', async (event, req) => {
   const id=String(req.requestId||`${event.sender.id}-${Date.now()}`);const controller=new AbortController();captionJobs.set(id,controller);
+  releaseLocalTts(); translatorStudio.releaseIdleVoice();
   try{return await transcribeKhmerKeepMix(req, {
     pythonBinary: tools.pythonBinary(),
+    stemPythonBinary: voxPython(),
     ffmpegBinary: tools.ffmpegBinary(),
     setupHint: tools.SETUP,
     workerScriptPath: tools.script('khmer_transcribe_worker.py'),
+    workerEnv: ai.sttEnv(),
     tempRootDir: path.join(app.getPath('temp'), 'kdmv-caption-jobs'),
     signal:controller.signal,
     onProgress: (stage, percent) => {
@@ -157,6 +229,8 @@ ipcMain.handle('captions:transcribe-khmer', async (event, req) => {
   });}finally{captionJobs.delete(id);}
 });
 ipcMain.handle('captions:cancel',(_event,requestId)=>{captionJobs.get(String(requestId))?.abort();return {ok:true};});
+
+require('./extras.cjs').registerExtras({ app, ipcMain, dialog, BrowserWindow, ai, translatorStudio, translateSubtitlesBatch, stemPython: voxPython });
 
 ipcMain.handle('translator:pick-video', (event) => translatorStudio.pickVideo(BrowserWindow.fromWebContents(event.sender)));
 ipcMain.handle('translator:pick-audio', (event) => translatorStudio.pickAudioFile(BrowserWindow.fromWebContents(event.sender)));
@@ -264,7 +338,7 @@ function serveBuiltApp() {
 
 function createWindow() {
   const win = new BrowserWindow({
-    title: 'KdmvStudio',
+    title: 'Kdmv Studio',
     icon: path.join(__dirname, '..', 'public', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     width: 1440,
     height: 900,

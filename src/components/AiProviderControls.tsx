@@ -40,6 +40,9 @@ export function KeyField({ provider, label, disabled }: { provider: KeyedProvide
           value={draft}
           disabled={disabled}
           onChange={(e) => setDraft(e.target.value)}
+          // a first key is saved on leaving the field; replacing one takes Save or Enter, so a stray character cannot overwrite it
+          onBlur={() => { if (!saved.saved && draft.trim()) void save(); }}
+          onKeyDown={(e) => { if (e.key === 'Enter' && draft.trim()) void save(); }}
         />
         <button type="button" className="stg-btn-secondary" disabled={disabled || !draft.trim()} onClick={() => void save()}>
           {tr('Save')}

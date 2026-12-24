@@ -1,5 +1,8 @@
 import { create } from 'zustand';
+import type { DetectedGender, DetectedSpeakerInfo } from '../types/audioGen';
 import type {
+  CharacterOverride,
+  SpeakerDetectionUpdate,
   TranslatorLogEntry,
   TranslatorLogLevel,
   TranslatorSegment,
@@ -7,16 +10,19 @@ import type {
   TranslatorVideoMeta,
 } from '../types/translator';
 import { currentGeminiModel, DEFAULT_GEMINI_MODEL } from '../utils/aiCost';
+import { genderOfSlot, slotForGender, type VoiceSlot } from '../utils/voiceProfiles';
 import { attachAutosave } from './translatorAutosave';
+import { mergeWithNext, replaceKhmer } from '../utils/segmentOps';
 
 export type TranslatorTab = 'transcribe' | 'translate' | 'dub';
-export type StatusFilter = 'all' | 'ok' | 'overflow' | 'error';
+export type StatusFilter = 'all' | 'ok' | 'overflow' | 'error' | 'noaudio';
 
 interface TranslatorStore {
   video: TranslatorVideoMeta | null;
   detectedLanguage: string | null;
   extractedAudioPath: string | null;
   segments: TranslatorSegment[];
+  characters: DetectedSpeakerInfo[];
   selectedIndex: number | null;
   settings: TranslatorSettings;
   activeTab: TranslatorTab;
@@ -34,6 +40,7 @@ interface TranslatorStore {
   setDetectedLanguage: (lang: string | null) => void;
   setExtractedAudioPath: (path: string | null) => void;
   setSegments: (segments: TranslatorSegment[]) => void;
+  setCharacters: (characters: DetectedSpeakerInfo[]) => void;
   appendSegment: (seg: TranslatorSegment) => void;
   applyTranslations: (updates: Array<{ index: number; khmerText: string }>) => void;
   updateOriginalText: (index: number, originalText: string) => void;
@@ -41,14 +48,39 @@ interface TranslatorStore {
   updateSegmentTime: (index: number, startSec: number, endSec: number) => void;
   addManualSegment: (startSec: number) => void;
   deleteSegment: (index: number) => void;
+  mergeSegment: (index: number) => void;
+  /** Returns how many lines changed. */
+  replaceInKhmer: (find: string, replace: string) => number;
   updateSegmentDub: (
     index: number,
     patch: { status: string; audioPath?: string | null; audioDurationSec?: number; appliedSpeed?: number }
   ) => void;
   setSelectedIndex: (index: number | null) => void;
   setSpeaker: (index: number, speaker: TranslatorSegment['speaker']) => void;
-  /** Voice detection: lines keep the sound they have until voices are generated again. */
-  applySpeakers: (speakers: Array<{ index: number; speaker: TranslatorSegment['speaker'] }>) => void;
+  /** Manual override for one line's character ID, gender, and/or voice profile slot before TTS. */
+  setSegmentSpeakerMeta: (
+    index: number,
+    patch: {
+      speaker?: VoiceSlot;
+      speakerId?: string;
+      gender?: DetectedGender;
+      speakerOverride?: boolean;
+    }
+  ) => void;
+  /** A general voice slot, `model:<id>`, or empty for the character's own. */
+  setLineVoice: (index: number, value: string) => void;
+  /** Moves lines to another character (merge or split), or to none. */
+  reassignLines: (indices: number[], speakerId: string | undefined) => void;
+  /** Manual override for an entire character cluster (e.g. CHAR_01) across all matching lines. */
+  overrideCharacter: (speakerId: string, patch: CharacterOverride) => void;
+  /** One voice for all of a character's lines: `model:<id>`, a general voice, or '' for the character's own. */
+  setCharacterVoice: (speakerId: string, value: string) => void;
+  /** Voice & speaker detection writeback: lines keep existing audio until re-voiced, and manual overrides are respected unless forced. */
+  applySpeakers: (
+    speakers: SpeakerDetectionUpdate[],
+    characters?: DetectedSpeakerInfo[],
+    force?: boolean
+  ) => void;
   patchSettings: (patch: Partial<TranslatorSettings>, persist?: boolean) => void;
   hydrateConfig: () => Promise<void>;
   setActiveTab: (tab: TranslatorTab) => void;
@@ -86,11 +118,27 @@ function nowStamp(): string {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join(':');
 }
 
+function applyCharOverridesToSegment(
+  seg: TranslatorSegment,
+  overrides: Record<string, CharacterOverride> | undefined
+): TranslatorSegment {
+  if (seg.speakerOverride || !seg.speakerId || !overrides?.[seg.speakerId]) return seg;
+  const ov = overrides[seg.speakerId];
+  const nextGender = ov.gender ?? seg.gender;
+  const nextSlot = ov.slot ?? (ov.gender ? slotForGender(ov.gender) : seg.speaker);
+  return {
+    ...seg,
+    ...(nextGender ? { gender: nextGender } : {}),
+    ...(nextSlot !== undefined ? { speaker: nextSlot } : {}),
+  };
+}
+
 export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
   video: null,
   detectedLanguage: null,
   extractedAudioPath: null,
   segments: [],
+  characters: [],
   selectedIndex: null,
   settings: { ...DEFAULT_SETTINGS },
   activeTab: 'transcribe',
@@ -117,14 +165,24 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
       detectedLanguage: null,
       extractedAudioPath: null,
       segments: [],
+      characters: [],
       selectedIndex: null,
       progress: 0,
       statusMessage: video ? `Loaded: ${video.fileName}` : 'Ready',
     }),
   setDetectedLanguage: (detectedLanguage) => set({ detectedLanguage }),
   setExtractedAudioPath: (extractedAudioPath) => set({ extractedAudioPath }),
-  setSegments: (segments) => set({ segments, selectedIndex: segments.length ? segments[0].index : null }),
-  appendSegment: (seg) => set((s) => ({ segments: [...s.segments, seg] })),
+  setSegments: (segments) =>
+    set((s) => {
+      const overrides = s.settings.characterOverrides;
+      const mapped = segments.map((seg) => applyCharOverridesToSegment(seg, overrides));
+      return { segments: mapped, selectedIndex: mapped.length ? mapped[0].index : null };
+    }),
+  setCharacters: (characters) => set({ characters }),
+  appendSegment: (seg) =>
+    set((s) => ({
+      segments: [...s.segments, applyCharOverridesToSegment(seg, s.settings.characterOverrides)],
+    })),
   applyTranslations: (updates) =>
     set((s) => {
       const map = new Map(updates.map((u) => [u.index, u.khmerText]));
@@ -187,6 +245,12 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
         selectedIndex: s.selectedIndex === index ? (nextList[0]?.index ?? null) : s.selectedIndex,
       };
     }),
+  mergeSegment: (index) => set((s) => ({ segments: mergeWithNext(s.segments, index), selectedIndex: index })),
+  replaceInKhmer: (find, replace) => {
+    const { segments, changed } = replaceKhmer(get().segments, find, replace);
+    if (changed) set({ segments });
+    return changed;
+  },
   updateSegmentDub: (index, patch) =>
     set((s) => ({
       segments: s.segments.map((seg) => (seg.index === index ? { ...seg, ...patch } : seg)),
@@ -194,16 +258,205 @@ export const useTranslatorStore = create<TranslatorStore>((set, get) => ({
   setSelectedIndex: (selectedIndex) => set({ selectedIndex }),
   setSpeaker: (index, speaker) =>
     set((s) => ({
-      segments: s.segments.map((seg) => (seg.index === index ? { ...seg, speaker, audioPath: null } : seg)),
+      segments: s.segments.map((seg) =>
+        seg.index === index
+          ? {
+              ...seg,
+              speaker,
+              gender: speaker ? genderOfSlot(speaker) : seg.gender,
+              speakerOverride: true,
+              voiceOverride: Boolean(speaker),
+              audioPath: null,
+            }
+          : seg
+      ),
     })),
-  applySpeakers: (speakers) =>
+  setSegmentSpeakerMeta: (index, patch) =>
     set((s) => {
-      const map = new Map(speakers.map((u) => [u.index, u.speaker]));
-      return { segments: s.segments.map((seg) => (map.has(seg.index) ? { ...seg, speaker: map.get(seg.index) } : seg)) };
+      const overrides = s.settings.characterOverrides ?? {};
+      let addedCharacter: DetectedSpeakerInfo | null = null;
+      if (patch.speakerId && !s.characters.some((c) => c.speakerId === patch.speakerId)) {
+        const g = patch.gender ?? (patch.speaker ? genderOfSlot(patch.speaker) : 'unknown');
+        addedCharacter = {
+          speakerId: patch.speakerId,
+          gender: g,
+          confidence: 1,
+          voiceSlot: patch.speaker ?? slotForGender(g) ?? null,
+          manualOverride: true,
+        };
+      }
+      const nextSegments = s.segments.map((seg) => {
+        if (seg.index !== index) return seg;
+        const nextSpeakerId = 'speakerId' in patch ? patch.speakerId : seg.speakerId;
+        const charOv = nextSpeakerId ? overrides[nextSpeakerId] : undefined;
+        let nextGender = patch.gender ?? charOv?.gender ?? seg.gender;
+        let nextSlot = 'speaker' in patch ? patch.speaker : seg.speaker;
+
+        if ('gender' in patch && !('speaker' in patch)) {
+          nextSlot = slotForGender(patch.gender);
+        } else if ('speaker' in patch && !('gender' in patch) && patch.speaker) {
+          nextGender = genderOfSlot(patch.speaker);
+        } else if ('speakerId' in patch && !('gender' in patch) && !('speaker' in patch) && nextSpeakerId) {
+          const foundChar = s.characters.find((c) => c.speakerId === nextSpeakerId);
+          nextGender = charOv?.gender ?? foundChar?.gender ?? nextGender;
+          nextSlot =
+            charOv?.slot ??
+            (foundChar?.voiceSlot as VoiceSlot | undefined) ??
+            (nextGender ? slotForGender(nextGender) : nextSlot);
+        }
+
+        const isManual = patch.speakerOverride ?? true;
+        return {
+          ...seg,
+          speakerId: nextSpeakerId,
+          gender: nextGender,
+          speaker: nextSlot,
+          speakerOverride: isManual,
+          voiceModelId: nextSpeakerId === seg.speakerId && !('speaker' in patch) ? seg.voiceModelId : undefined,
+          voiceOverride:
+            'speaker' in patch ? Boolean(patch.speaker) : nextSpeakerId === seg.speakerId ? seg.voiceOverride : false,
+          audioPath: null,
+        };
+      });
+      return {
+        segments: nextSegments,
+        ...(addedCharacter ? { characters: [...s.characters, addedCharacter] } : {}),
+      };
+    }),
+  setLineVoice: (index, value) => {
+    const model = value.startsWith('model:') ? value.slice(6) : undefined;
+    if (!model) get().setSpeaker(index, (value || undefined) as VoiceSlot | undefined);
+    set((s) => ({
+      segments: s.segments.map((seg) =>
+        seg.index === index ? { ...seg, voiceModelId: model, ...(model ? { voiceOverride: true, audioPath: null } : {}) } : seg
+      ),
+    }));
+  },
+  reassignLines: (indices, speakerId) => {
+    const moved = new Set(indices);
+    for (const index of moved) get().setSegmentSpeakerMeta(index, { speakerId });
+    // a character with no lines left is gone
+    set((s) => ({ characters: s.characters.filter((c) => s.segments.some((line) => line.speakerId === c.speakerId)) }));
+  },
+  overrideCharacter: (speakerId, patch) => {
+    const state = get();
+    const prevOverrides = state.settings.characterOverrides ?? {};
+    const mergedOv: CharacterOverride = { ...prevOverrides[speakerId], ...patch };
+    if (patch.gender && !patch.slot) {
+      mergedOv.slot = slotForGender(patch.gender);
+    } else if (patch.slot && !patch.gender) {
+      mergedOv.gender = genderOfSlot(patch.slot);
+    }
+    const nextOverrides = { ...prevOverrides, [speakerId]: mergedOv };
+    const nextSettings = { ...state.settings, characterOverrides: nextOverrides };
+
+    const nextCharacters = state.characters.some((c) => c.speakerId === speakerId)
+      ? state.characters.map((c) =>
+          c.speakerId === speakerId
+            ? {
+                ...c,
+                ...(mergedOv.label !== undefined ? { label: mergedOv.label } : {}),
+                ...(mergedOv.gender !== undefined ? { gender: mergedOv.gender } : {}),
+                ...(mergedOv.slot !== undefined ? { voiceSlot: mergedOv.slot } : {}),
+                manualOverride: true,
+              }
+            : c
+        )
+      : [
+          ...state.characters,
+          {
+            speakerId,
+            label: mergedOv.label,
+            gender: mergedOv.gender ?? 'unknown',
+            confidence: 1,
+            voiceSlot: mergedOv.slot ?? null,
+            manualOverride: true,
+          },
+        ];
+
+    const voiceChanged = patch.gender !== undefined || patch.slot !== undefined;
+    const nextSegments = state.segments.map((seg) => {
+      if (seg.speakerId !== speakerId) return seg;
+      const nextGender = mergedOv.gender ?? seg.gender;
+      const nextSlot = mergedOv.slot !== undefined ? mergedOv.slot : seg.speaker;
+      return {
+        ...seg,
+        ...(nextGender ? { gender: nextGender } : {}),
+        ...(voiceChanged ? { speaker: nextSlot, audioPath: null } : {}),
+      };
+    });
+
+    set({ settings: nextSettings, characters: nextCharacters, segments: nextSegments });
+    if (typeof window !== 'undefined' && window.kdmv?.translatorSaveConfig) {
+      void window.kdmv.translatorSaveConfig({ characterOverrides: nextOverrides });
+    }
+  },
+  setCharacterVoice: (speakerId, value) => {
+    const model = value.startsWith('model:') ? value.slice(6) : undefined;
+    const slot = model ? undefined : ((value || undefined) as VoiceSlot | undefined);
+    if (slot) get().overrideCharacter(speakerId, { slot });
+    else if (!model) {
+      // back to the character's own: the general voice chosen earlier is forgotten
+      get().overrideCharacter(speakerId, { slot: undefined });
+      set((s) => ({ characters: s.characters.map((c) => (c.speakerId === speakerId ? { ...c, voiceSlot: null } : c)) }));
+    }
+    set((s) => ({
+      segments: s.segments.map((seg) =>
+        seg.speakerId === speakerId
+          ? {
+              ...seg,
+              voiceModelId: model,
+              voiceOverride: Boolean(model || slot),
+              ...(model ? {} : { speaker: slot ?? slotForGender(seg.gender) }),
+              audioPath: null,
+            }
+          : seg
+      ),
+    }));
+  },
+  applySpeakers: (speakers, characters, force = false) =>
+    set((s) => {
+      const map = new Map(speakers.map((u) => [u.index, u]));
+      const overrides = s.settings.characterOverrides;
+      const nextSegments = s.segments.map((seg) => {
+        const u = map.get(seg.index);
+        if (!u) return seg;
+        if (seg.speakerOverride && !force) {
+          return {
+            ...seg,
+            pitchHz: u.pitchHz ?? seg.pitchHz,
+            genderConfidence: u.genderConfidence ?? seg.genderConfidence,
+          };
+        }
+        const updated: TranslatorSegment = {
+          ...seg,
+          ...('speaker' in u ? { speaker: (u.speaker ?? undefined) as VoiceSlot | undefined } : {}),
+          ...('speakerId' in u && u.speakerId ? { speakerId: u.speakerId } : {}),
+          ...(u.gender ? { gender: u.gender } : {}),
+          ...(u.genderConfidence !== undefined ? { genderConfidence: u.genderConfidence } : {}),
+          ...(u.pitchHz !== undefined ? { pitchHz: u.pitchHz } : {}),
+        };
+        return applyCharOverridesToSegment(updated, overrides);
+      });
+      const nextChars = characters
+        ? characters.map((c) => {
+            const ov = overrides?.[c.speakerId];
+            return ov
+              ? {
+                  ...c,
+                  ...(ov.label ? { label: ov.label } : {}),
+                  ...(ov.gender ? { gender: ov.gender } : {}),
+                  ...(ov.slot ? { voiceSlot: ov.slot } : {}),
+                  manualOverride: true,
+                }
+              : c;
+          })
+        : s.characters;
+      return { segments: nextSegments, characters: nextChars };
     }),
   patchSettings: (patch, persist = true) => {
     set((s) => ({ settings: { ...s.settings, ...patch } }));
-    if (persist && window.kdmv?.translatorSaveConfig) {
+    if (persist && typeof window !== 'undefined' && window.kdmv?.translatorSaveConfig) {
       void window.kdmv.translatorSaveConfig(patch);
     }
   },

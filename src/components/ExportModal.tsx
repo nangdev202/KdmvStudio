@@ -47,6 +47,7 @@ export function ExportModal({ onClose, aspectRatio }: { onClose: () => void; asp
   const [fps, setFps] = useState<number>(defaults.fps);
   const [crf, setCrf] = useState(defaults.crf);
   const [preset, setPreset] = useState<string>(defaults.preset);
+  const [instrumentalOnly, setInstrumentalOnly] = useState(false);
   const [hwAccel, setHwAccel] = useState<boolean>(defaults.hardwareAcceleration);
   const [hwEncoderName, setHwEncoderName] = useState<string>('libx264');
   const [includeSubtitles, setIncludeSubtitles] = useState(clips.some((c) => c.type === 'text'));
@@ -151,7 +152,7 @@ export function ExportModal({ onClose, aspectRatio }: { onClose: () => void; asp
     try {
       await window.kdmv?.startFfmpegExport({
         project: { tracks, clips, autoDucking },
-        options: { resolution, fps, crf, preset, aspectRatio, hardwareAcceleration: hwAccel },
+        options: { resolution, fps, crf, preset, aspectRatio, instrumentalOnly, hardwareAcceleration: hwAccel },
         duckMusicDb: autoDucking?.enabled ? autoDucking.duckDb : 0,
         duckAttackMs: autoDucking?.attackMs,
         duckReleaseMs: autoDucking?.releaseMs,
@@ -179,7 +180,7 @@ export function ExportModal({ onClose, aspectRatio }: { onClose: () => void; asp
   const addToQueue = async (ids: RenderPresetId[]) => {
     const burn = includeSubtitles && shownCaptions().length > 0;
     const subtitles = burn ? assText() : undefined;
-    const base = { resolution, fps, aspectRatio, hardwareAcceleration: hwAccel };
+    const base = { resolution, fps, aspectRatio, instrumentalOnly, hardwareAcceleration: hwAccel };
     const jobs = ids.map((id) => {
       const label = queueOutputs.find((o) => o.id === id)!.label;
       const preset = id;
@@ -279,6 +280,11 @@ export function ExportModal({ onClose, aspectRatio }: { onClose: () => void; asp
           </select>
         </label>
 
+        <label className="check">
+          <input type="checkbox" checked={instrumentalOnly} disabled={running} onChange={e => setInstrumentalOnly(e.target.checked)} />
+          Instrumental / Music + SFX Only
+        </label>
+        <small>Excludes VO. Demucs separates mixed video audio and may remove singing. Tag songs as Music.</small>
         {hwEncoderName !== 'libx264' && (
           <label className="check" style={{ marginBottom: 8 }}>
             <input type="checkbox" checked={hwAccel} onChange={(e) => setHwAccel(e.target.checked)} disabled={running} />

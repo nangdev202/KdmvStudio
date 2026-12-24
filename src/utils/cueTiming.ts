@@ -152,9 +152,13 @@ export function stampVoiceClips(
   });
 }
 
+/** A dubbed line may run this far into the pause after it, and be spoken this much faster to stay on time. */
+const SPILL_SECONDS = 2;
+const CATCH_UP_SPEED = 1.4;
+
 /**
- * Places each line's audio and caption so that neither overlaps the next. Audio is sped up or slowed only
- * within the natural range; what still does not fit pushes the lines after it later.
+ * Places each line's audio and caption so that neither overlaps the next. A voice longer than its line first uses
+ * the pause before the next one, then is spoken faster; what still does not fit pushes the lines after it later.
  */
 export function fitCues(
   cues: Array<{ id: string; start: number; end: number; seconds: number }>,
@@ -166,13 +170,14 @@ export function fitCues(
   let free = 0;
   ordered.forEach((cue, i) => {
     const next = ordered[i + 1]?.start ?? Infinity;
-    const slotEnd = Math.min(cue.end, next);
+    const captionEnd = Math.min(cue.end, next);
+    const slotEnd = Math.min(next, cue.end + SPILL_SECONDS);
     const at = (start: number) => {
       const room = Math.max(0.1, slotEnd - start);
       const wanted = cue.seconds > room ? cue.seconds / room : Math.min(1, cue.seconds / Math.max(0.1, cue.end - cue.start));
-      const speed = Number(clampNaturalSpeed(wanted).toFixed(3));
+      const speed = Number((wanted > 1 ? Math.min(CATCH_UP_SPEED, wanted) : clampNaturalSpeed(wanted)).toFixed(3));
       const duration = cue.seconds / speed;
-      return { start, duration, speed, captionDuration: Math.max(duration, slotEnd - start) };
+      return { start, duration, speed, captionDuration: Math.max(duration, captionEnd - start) };
     };
     let place = at(Math.max(cue.start, free));
     for (const other of busy) {

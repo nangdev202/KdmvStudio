@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
+import { applyPostTranscriptionEnrichment } from '../hooks/useAutoPipeline';
+import { useAutoPipelineStore } from '../store/useAutoPipelineStore';
+import { useDubStore } from '../store/useDubStore';
 import { useTimelineStore } from '../store/useTimelineStore';
 import type { PipelineAdapters, PipelineControl, PipelineCue } from '../types/autoPipeline';
 import type { TimelineClipState } from '../types/editor';
@@ -49,9 +52,15 @@ describe('duration fit', () => {
   it('clamps speed and pushes later lines so nothing overlaps', () => {
     insert([cue('a', 0, 2, { durationSec: 6 }), cue('b', 2, 4, { durationSec: 0.5 }), cue('c', 3, 6)]);
     const voices = state().clips.filter((c) => c.id.startsWith('vo-'));
-    for (const v of voices) expect((v.speed ?? 1) >= 0.85 && (v.speed ?? 1) <= 1.18).toBe(true);
+    for (const v of voices) expect((v.speed ?? 1) >= 0.85 && (v.speed ?? 1) <= 1.4).toBe(true);
     expect(overlaps(voices)).toBe(false);
     expect(overlaps(state().clips.filter((c) => c.type === 'text'))).toBe(false);
+  });
+
+  it('uses the pause after a line before pushing the next one', () => {
+    const places = fitCues([{ id: 'a', start: 0, end: 1, seconds: 2.4 }, { id: 'b', start: 3, end: 4, seconds: 1 }]);
+    expect(places.get('a')).toMatchObject({ speed: 1, duration: 2.4 });
+    expect(places.get('b')!.start).toBe(3);
   });
 
   it('steps past audio that is already on the VO track', () => {
@@ -189,5 +198,50 @@ describe('orchestrator', () => {
     const after = await runAutoPipeline(cached, ports({ insert: async (c) => { placed.push(...c.map((x) => x.cueId)); return c; } }), control(), { only: new Set(['a']) });
     expect([spoken, placed]).toEqual([['a'], ['a']]);
     expect(after.slice(1)).toEqual(cached.slice(1));
+  });
+
+  it('enriches cues with gender, speaking rate, pauses, QC flags, pre-mapped Khmer voices, and preserves word timings on insert', () => {
+    useDubStore.setState({ settings: {}, detectedSpeakers: {}, failed: {}, progress: null, cancelled: false });
+    const runCtx = { settings: { ...DEFAULT_DUB_SETTINGS }, profiles: {}, provider: 'edge_tts' };
+    const rawCues: PipelineCue[] = [
+      cue('k1', 0, 2, {
+        sourceText: 'សួស្តី បងប្អូន',
+        khmerText: 'សួស្តី បងប្អូន',
+        words: [
+          { word: 'សួស្តី', start: 0.1, end: 0.9 },
+          { word: 'បងប្អូន', start: 1.1, end: 1.9 },
+        ],
+        speakerId: 'SPEAKER_01',
+        gender: 'female',
+        genderConfidence: 0.94,
+        asrConfidence: 0.35,
+      }),
+      cue('k2', 2.8, 4.8, {
+        sourceText: 'បាទ អរគុណ',
+        khmerText: 'បាទ អរគុណ',
+        speakerId: 'SPEAKER_02',
+        gender: 'male',
+        genderConfidence: 0.89,
+        asrConfidence: 0.91,
+      }),
+    ];
+
+    const { cues: enriched, summary } = applyPostTranscriptionEnrichment(rawCues, runCtx, { runKey: 'test-run' });
+    expect(enriched[0].assignedVoiceId).toBe('km-KH-SreymomNeural');
+    expect(enriched[1].assignedVoiceId).toBe('km-KH-PisethNeural');
+    expect(enriched[0].pauseAfterSec).toBeCloseTo(0.8, 2);
+    expect(enriched[0].lowConfidence).toBe(true);
+    expect(summary.lowConfidenceCount).toBe(1);
+    expect(useAutoPipelineStore.getState().enrichment['test-run'].characters).toHaveLength(2);
+
+    insert(enriched);
+    const placedK1 = state().clips.find((c) => c.id === 'k1')!;
+    expect(placedK1.speakerId).toBe('SPEAKER_01');
+    expect(placedK1.detectedGender).toBe('female');
+    expect(placedK1.asrConfidence).toBe(0.35);
+    expect(placedK1.captionWords).toEqual([
+      { word: 'សួស្តី', start: 0.1, end: 0.9 },
+      { word: 'បងប្អូន', start: 1.1, end: 1.9 },
+    ]);
   });
 });

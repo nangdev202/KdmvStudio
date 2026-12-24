@@ -61,7 +61,7 @@ export function SetupScreen({ children }: { children: ReactNode }) {
     {open && <div className="setup-screen">
       <div className="setup-card">
         <h2>Requirements</h2>
-        <p className="setup-muted">KdmvStudio needs these programs. Installing downloads them from the internet.</p>
+        <p className="setup-muted">Kdmv Studio needs these programs. Installing downloads them from the internet.</p>
         {!items && <p className="setup-muted"><Loader2 size={16} className="spin" /> Checking…</p>}
         {items?.map((item) => (
           <div className="setup-row" key={item.id}>
@@ -83,7 +83,7 @@ export function SetupScreen({ children }: { children: ReactNode }) {
             <Button disabled={Boolean(installing) || !missing.some((item) => item.canInstall)} onClick={() => void install(missing.map((item) => item.id))}>Install all</Button>
           )}
           <Button variant="primary" disabled={Boolean(installing)} onClick={() => setOpen(false)}>
-            {items && missing.length === 0 ? 'Open KdmvStudio' : 'Continue anyway'}
+            {items && missing.length === 0 ? 'Open Kdmv Studio' : 'Continue anyway'}
           </Button>
         </footer>
       </div>

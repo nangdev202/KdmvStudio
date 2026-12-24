@@ -66,7 +66,7 @@ export const TimelineClip = memo(function TimelineClip({ clip, onVoiceoverFromSu
     window.addEventListener('pointercancel', end);
   };
 
-  return <div className={`clip ${selected || inSelection ? 'selected' : ''} ${trimming ? 'trimming' : ''} ${roleMeta ? 'has-role' : ''}`} draggable={!trimming && !locked}
+  return <div data-clip-id={clip.id} className={`clip ${selected || inSelection ? 'selected' : ''} ${trimming ? 'trimming' : ''} ${roleMeta ? 'has-role' : ''}`} draggable={!trimming && !locked}
     style={{ left: clip.startTime * zoom, width: clip.duration * zoom, background: clip.color }} onClick={e => { if (e.ctrlKey || e.metaKey) return useTimelineStore.getState().toggleInSelection(clip.id); select(); }}
     onDragStart={e => { grab.current = e.clientX - e.currentTarget.getBoundingClientRect().left; }}
     onContextMenu={e => { if (!track) return; e.preventDefault(); e.stopPropagation(); select(); setMenu({ x: e.clientX, y: e.clientY }); }}

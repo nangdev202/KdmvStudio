@@ -24,6 +24,10 @@ export interface ExportDefaults extends CaptionSettings {
   defaultSnapEnabled: boolean;
   defaultAutoDucking: boolean;
   hardwareAcceleration: boolean;
+  /** Khmer Segments: play a line's voice when it is picked or newly generated. */
+  autoPreview: boolean;
+  /** Put the Khmer voice on the timeline as soon as it has been generated. */
+  autoAddDubbed: boolean;
 }
 
 const initial: ExportDefaults = {
@@ -37,6 +41,8 @@ const initial: ExportDefaults = {
   defaultSnapEnabled: true,
   defaultAutoDucking: true,
   hardwareAcceleration: true,
+  autoPreview: false,
+  autoAddDubbed: true,
   engine: 'builtin',
   sourceLanguage: 'auto',
   translateToKhmer: false,
@@ -59,6 +65,8 @@ function persist(state: ExportDefaults) {
     defaultSnapEnabled: state.defaultSnapEnabled,
     defaultAutoDucking: state.defaultAutoDucking,
     hardwareAcceleration: state.hardwareAcceleration,
+    autoPreview: state.autoPreview,
+    autoAddDubbed: state.autoAddDubbed,
     engine: state.engine,
     sourceLanguage: state.sourceLanguage,
     translateToKhmer: state.translateToKhmer,

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { AspectRatio, AssetTab, EditorState } from '../types/editor';
 import type { AudioGenMode } from '../types/audioGen';
+import { useSettingsStore } from './useSettingsStore';
 
 /** Something for the editor to open as soon as it is on screen, chosen from another page. */
 export type EditorRequest =
@@ -31,7 +32,7 @@ export const useEditorStore = create<EditorStore>(set => {
   const patch = (next: Partial<EditorState>) => set(s => ({ state: { ...s.state, ...next } }));
   return {
     page: 'home',
-    state: { activeTab: 'Media', selectedClipId: null, isPlaying: false, aspectRatio: '16:9', zoom: 100 },
+    state: { activeTab: 'Media', selectedClipId: null, isPlaying: false, aspectRatio: useSettingsStore.getState().defaultAspectRatio, zoom: 100 },
     go: page => { patch({ isPlaying: false }); set({ page }); },
     request: null,
     openTool: request => set(s => ({ page: 'editor', request, state: { ...s.state, isPlaying: false, activeTab: 'tab' in request ? request.tab : s.state.activeTab } })),

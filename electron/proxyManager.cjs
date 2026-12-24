@@ -1,9 +1,9 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
-const { ffmpegBinary, ffprobeBinary } = require('./tools.cjs');
-const { getDeviceProfile } = require('./deviceProfile.cjs');
+const { spawn, execFile } = require('child_process');
+const { ffmpegBinary, ffprobeBinary, background } = require('./tools.cjs');
+const { getDeviceProfile, detectDevice } = require('./deviceProfile.cjs');
 
 function key(file, st) {
   const height = getDeviceProfile().recommended.proxyHeight || 720;
@@ -25,68 +25,93 @@ function pump() {
   }
 }
 
+function videoArgsFor(encoder, threads) {
+  if (encoder === 'h264_videotoolbox') return ['-c:v', 'h264_videotoolbox', '-q:v', '60', '-allow_sw', '1'];
+  if (encoder === 'h264_nvenc') return ['-c:v', 'h264_nvenc', '-preset', 'p2', '-cq', '26'];
+  if (encoder === 'h264_qsv') return ['-c:v', 'h264_qsv', '-global_quality', '26'];
+  if (encoder === 'h264_amf') return ['-c:v', 'h264_amf', '-quality', 'speed', '-qp_i', '26', '-qp_p', '26'];
+  return ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-threads', String(threads)];
+}
+
+const seconds = (match) => Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+
 function run({ clipId, sourcePath, emit, root, resolve, reject }) {
   sourceByClip.set(clipId, sourcePath);
-  fs.stat(sourcePath, (err, st) => {
-    if (err) return reject(err);
+  // holds this clip's place in the queue while the file and the hardware are looked at
+  const waiting = { killed: false, kill() { this.killed = true; } };
+  active.set(clipId, waiting);
+  const fail = (error) => {
+    active.delete(clipId);
+    emit({ clipId, percent: 0, status: 'error', error: error.message });
+    reject(error);
+    pump();
+  };
+
+  Promise.all([fs.promises.stat(sourcePath), detectDevice()]).then(([st, profile]) => {
     const out = path.join(root, `${key(sourcePath, st)}.mp4`);
+    // encoded under another name, so a cancelled or failed proxy is never mistaken for a finished one
+    const partial = `${out}.part.mp4`;
+    if (waiting.killed) return fail(new Error('Proxy encoding was cancelled.'));
     fs.mkdirSync(root, { recursive: true });
-    if (fs.existsSync(out)) return resolve({ clipId, proxySrc: out });
+    if (fs.existsSync(out)) {
+      active.delete(clipId);
+      resolve({ clipId, proxySrc: out });
+      return pump();
+    }
     emit({ clipId, percent: 0, status: 'encoding' });
 
-    const profile = getDeviceProfile();
-    const hw = profile.hwEncoder;
-    const videoArgs =
-      hw === 'h264_videotoolbox'
-        ? ['-c:v', 'h264_videotoolbox', '-q:v', '60', '-allow_sw', '1']
-        : hw === 'h264_nvenc'
-        ? ['-c:v', 'h264_nvenc', '-preset', 'p2', '-cq', '26']
-        : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26', '-threads', String(profile.recommended.ffmpegThreads)];
+    const encode = (encoder) => {
+      const p = background(spawn(ffmpegBinary(), [
+        '-y', '-i', sourcePath,
+        '-vf', `scale=-2:${profile.recommended.proxyHeight}:flags=fast_bilinear`,
+        ...videoArgsFor(encoder, profile.recommended.ffmpegThreads),
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
+        partial,
+      ], { windowsHide: true }));
+      active.set(clipId, p);
+      let total = 0;
+      p.stderr.on('data', (d) => {
+        const line = d.toString();
+        const length = line.match(/Duration: (\d+):(\d+):(\d+\.\d+)/);
+        if (length) total = seconds(length);
+        const at = line.match(/time=(\d+):(\d+):(\d+\.\d+)/);
+        if (at && total) emit({ clipId, percent: Math.min(99, (seconds(at) / total) * 100), status: 'encoding' });
+      });
+      p.on('error', (e) => fail(new Error(`FFmpeg unavailable: ${e.message}`)));
+      p.on('close', (c) => {
+        if (c === 0 && !p.killed) {
+          fs.renameSync(partial, out);
+          active.delete(clipId);
+          emit({ clipId, percent: 100, status: 'ready' });
+          resolve({ clipId, proxySrc: out });
+          return pump();
+        }
+        fs.rmSync(partial, { force: true });
+        // a busy or unsupported graphics encoder: the processor can still do it
+        if (!p.killed && encoder !== 'libx264') return encode('libx264');
+        fail(new Error(`Proxy encoding failed (${c})`));
+      });
+    };
+    encode(profile.hwEncoder);
+  }).catch(fail);
+}
 
-    const p = spawn(ffmpegBinary(), [
-      '-y', '-i', sourcePath,
-      '-vf', `scale=-2:${profile.recommended.proxyHeight}:flags=fast_bilinear`,
-      ...videoArgs,
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
-      out,
-    ]);
-    active.set(clipId, p);
-    p.stderr.on('data', (d) => {
-      const m = d.toString().match(/time=(\d+):(\d+):(\d+\.\d+)/);
-      if (m) emit({ clipId, percent: Math.min(99, Number(m[1]) * 4 + Number(m[2]) / 15), status: 'encoding' });
-    });
-    p.on('error', (e) => {
-      active.delete(clipId);
-      emit({ clipId, percent: 0, status: 'error', error: `FFmpeg unavailable: ${e.message}` });
-      reject(e);
-      pump();
-    });
-    p.on('close', (c) => {
-      active.delete(clipId);
-      if (c === 0) {
-        emit({ clipId, percent: 100, status: 'ready' });
-        resolve({ clipId, proxySrc: out });
-      } else {
-        emit({ clipId, percent: 0, status: 'error', error: `Proxy encoding failed (${c})` });
-        reject(new Error(`Proxy encoding failed (${c})`));
-      }
-      pump();
-    });
+/** The picture's height, or 0 when it cannot be read. */
+function videoHeight(sourcePath) {
+  return new Promise((resolve) => {
+    execFile(
+      ffprobeBinary(),
+      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', sourcePath],
+      { windowsHide: true, timeout: 20000 },
+      (error, stdout) => resolve(error ? 0 : Number(String(stdout).trim().split('x')[1]) || 0),
+    );
   });
 }
 
-function ensureProxy(clipId, sourcePath, emit, root) {
-  try {
-    const probe = spawnSync(
-      ffprobeBinary(),
-      ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', sourcePath],
-      { encoding: 'utf8' }
-    ).stdout.trim();
-    const h = Number(probe.split('x')[1]);
-    const maxProxyHeight = getDeviceProfile().recommended.proxyHeight || 720;
-    if (h && h <= maxProxyHeight) return Promise.resolve({ clipId, proxySrc: sourcePath });
-  } catch {}
+async function ensureProxy(clipId, sourcePath, emit, root) {
+  const h = await videoHeight(sourcePath);
+  if (h && h <= (getDeviceProfile().recommended.proxyHeight || 720)) return { clipId, proxySrc: sourcePath };
   emit({ clipId, percent: 0, status: 'queued' });
   return new Promise((resolve, reject) => {
     queue.push({ clipId, sourcePath, emit, root, resolve, reject });

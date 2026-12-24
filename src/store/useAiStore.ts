@@ -7,7 +7,7 @@ const DEFAULTS: AiSettings = {
   voiceover: 'voxcpm2_local',
   allowCloudFallback: false,
   translation: { tone: 'natural', instructions: '' },
-  voxcpm: { remoteType: 'custom', cfgValue: 2, steps: 10, normalize: false, denoise: false, retryBadcase: true, device: 'auto', style: '' },
+  voxcpm: { remoteType: 'custom', cfgValue: 2, steps: 10, normalize: false, denoise: false, retryBadcase: true, device: 'auto', style: '', cloneBackend: 'auto', localCloneEngine: 'voxcpm2', gptSovitsUrl: '', rvcModelsDir: '' },
   voxcpmModelPath: 'openbmb/VoxCPM2',
   voiceFallbackOrder: ['voxcpm2_local','voxcpm2_remote','edge_tts'],
   routes: {

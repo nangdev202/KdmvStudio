@@ -4,8 +4,32 @@ import { speedOf } from './trim';
 
 const KHMER_CHAR = /[\u1780-\u17FF]/;
 
-export interface CaptionQcIssue { clipId: string; code: 'cps-high'|'duration-short'|'duration-long'|'overlap'|'line-break'; message: string; severity: 'warning'|'error'; /** Set when the trouble is in the second line of a bilingual caption. */ field?: 'secondaryText'; }
-export interface CaptionQcOptions { minDuration?: number; maxDuration?: number; maxCps?: number; maxCharsPerLine?: number; }
+export type CaptionQcCode =
+  | 'cps-high'
+  | 'duration-short'
+  | 'duration-long'
+  | 'overlap'
+  | 'line-break'
+  | 'low-confidence'
+  | 'clipped-words';
+
+export interface CaptionQcIssue {
+  clipId: string;
+  code: CaptionQcCode;
+  message: string;
+  severity: 'warning' | 'error';
+  /** Set when the trouble is in the second line of a bilingual caption. */
+  field?: 'secondaryText';
+}
+
+export interface CaptionQcOptions {
+  minDuration?: number;
+  maxDuration?: number;
+  maxCps?: number;
+  maxCharsPerLine?: number;
+  /** Minimum ASR confidence (0..1) before flagging a low-confidence warning. Default: 0.45. */
+  minConfidence?: number;
+}
 
 const COENG = '\u17D2';
 /** Vowels, signs, the subscript marker and closing punctuation belong to what is before them. */
@@ -56,6 +80,20 @@ export function inspectCaptionQc(captions: TimelineClipState[], options: Caption
       else if (lines.some((line) => [...line].length > width))
         add('line-break', `${where}add a Khmer-safe line break at about ${width} characters.`, 'warning', field);
     }
+    const minConf = options.minConfidence ?? 0.45;
+    if (typeof c.asrConfidence === 'number' && c.asrConfidence < minConf) {
+      add('low-confidence', `low transcription confidence (${Math.round(c.asrConfidence * 100)}%) — verify wording.`, 'warning');
+    }
+    if (c.captionWords?.length) {
+      const clipEnd = c.startTime + duration;
+      const outOfBounds = c.captionWords.some((w) => w.start < c.startTime - 0.02 || w.end > clipEnd + 0.02);
+      const squashedEdge = [c.captionWords[0], c.captionWords[c.captionWords.length - 1]].some(
+        (w) => w && readingLength(w.word.trim()) >= 2 && w.end - w.start < 0.045
+      );
+      if (outOfBounds || squashedEdge) {
+        add('clipped-words', 'word timing is clipped at caption boundary.', 'warning');
+      }
+    }
   });
   return issues;
 }
@@ -87,7 +125,8 @@ export function fixCaptionQc(captions: TimelineClipState[], options: CaptionQcOp
       // not if it would leave the caption too short to read, or make it too fast
       if (trimmed >= min && (longest / trimmed <= cps || longest / duration > cps)) duration = trimmed;
     } else {
-      const wanted = Math.min(max, Math.max(min, longest / cps));
+      const lastWordEnd = c.captionWords?.length ? Math.max(...c.captionWords.map((w) => w.end)) - c.startTime : 0;
+      const wanted = Math.min(max, Math.max(min, longest / cps, lastWordEnd));
       // rounded up to the millisecond, so the lengthened caption passes the check
       if (wanted > duration) duration = Math.max(duration, Math.min(Math.ceil(wanted * 1000) / 1000, nextStart - c.startTime));
     }
@@ -157,38 +196,80 @@ export function segmentsToCaptions(
   const from = clip.inPoint;
   const to = clip.inPoint + clip.duration * speed;
   const at = (sourceSec: number) => clip.startTime + (Math.max(from, Math.min(to, sourceSec)) - from) / speed;
+  const noSpaceScript = /[\u1780-\u17FF\u0E00-\u0E7F\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+
   return segments
-    .filter((s) => s.text.trim() && s.endSec > from + 0.05 && s.startSec < to - 0.05)
-    .map((s) => {
-      const startTime = at(s.startSec);
-      const duration = Math.max(0.3, at(s.endSec) - startTime);
-      const rawWords = (s.words as unknown as { text: string; startSec: number; endSec: number }[])
-        .filter((w) => w.endSec > from && w.startSec < to)
-        .map((w) => ({ word: w.text, start: at(w.startSec), end: at(w.endSec) }));
+    .filter((s) => s.text.trim() && s.endSec > from + 0.01 && s.startSec < to - 0.01)
+    .flatMap((s) => {
+      const normalizedWords = ((s.words ?? []) as unknown as Array<{
+        word?: string;
+        text?: string;
+        start?: number;
+        end?: number;
+        startSec?: number;
+        endSec?: number;
+      }>)
+        .map((w) => ({
+          word: String(w.word ?? w.text ?? '').trim(),
+          startSec: Number(w.start ?? w.startSec ?? s.startSec),
+          endSec: Number(w.end ?? w.endSec ?? s.endSec),
+        }))
+        .filter((w) => w.word && !Number.isNaN(w.startSec) && !Number.isNaN(w.endSec));
+
+      const inRangeWords = normalizedWords.filter((w) => w.endSec > from + 0.005 && w.startSec < to - 0.005);
+      // If a multi-word segment straddles clip.inPoint or clip.outPoint, keep only the words spoken inside [from, to]
+      const straddlesTrim =
+        normalizedWords.length > 1 &&
+        inRangeWords.length < normalizedWords.length &&
+        (s.startSec < from - 0.05 || s.endSec > to + 0.05);
+      if (normalizedWords.length > 1 && inRangeWords.length === 0) return [];
+
+      const effStartSec = straddlesTrim ? Math.max(from, inRangeWords[0].startSec) : s.startSec;
+      const effEndSec = straddlesTrim ? Math.min(to, inRangeWords[inRangeWords.length - 1].endSec) : s.endSec;
+      const startTime = at(effStartSec);
+      const duration = Math.max(0.3, at(effEndSec) - startTime);
+
+      const rawWords: CaptionWord[] = inRangeWords.map((w) => ({
+        word: w.word,
+        start: at(w.startSec),
+        end: Math.max(at(w.startSec) + 0.02, at(w.endSec)),
+      }));
+
+      const cleanText = straddlesTrim
+        ? inRangeWords
+            .map((w) => w.word)
+            .join(noSpaceScript.test(s.text) ? '' : ' ')
+            .trim()
+        : s.text.trim();
+      if (!cleanText) return [];
 
       // If Khmer segment came back as one giant token without spaces, segment it for smooth word karaoke
-      const cleanText = s.text.trim();
       const words =
         KHMER_CHAR.test(cleanText) && rawWords.length <= 1
           ? segmentKhmerWords(cleanText, startTime, startTime + duration)
           : rawWords;
 
-      return {
-        id: newId(),
-        trackId: 'text-1',
-        type: 'text' as const,
-        src: '',
-        name: cleanText,
-        startTime,
-        duration,
-        inPoint: 0,
-        outPoint: duration,
-        transform: { x: 0, y: 380, scale: 1, rotation: 0, opacity: 1 },
-        color: '#B85D19',
-        captionLanguage: language,
-        captionWords: words.length ? words : undefined,
-        speakerId: s.speakerId,
-        asrConfidence: s.confidence,
-      };
+      return [
+        {
+          id: newId(),
+          trackId: 'text-1',
+          type: 'text' as const,
+          src: '',
+          name: cleanText,
+          startTime,
+          duration,
+          inPoint: 0,
+          outPoint: duration,
+          transform: { x: 0, y: 380, scale: 1, rotation: 0, opacity: 1 },
+          color: '#B85D19',
+          captionLanguage: language,
+          captionWords: words.length ? words : undefined,
+          speakerId: s.speakerId,
+          detectedGender: s.gender,
+          genderConfidence: s.genderConfidence,
+          speakerPitchHz: s.pitchHz,
+          asrConfidence: s.confidence,
+        },
+      ];
     });
 }

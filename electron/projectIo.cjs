@@ -14,7 +14,7 @@ function envelope({ customEffectPresets = [], customCaptionPresets = [], ...proj
     // files saved before the rename have no `app` field, and open the same way
     app: 'kdmv-studio',
     savedAt: new Date().toISOString(),
-    appVersion: '0.1.0',
+    appVersion: require('../package.json').version,
     project: {
       ...project,
       clips: project.clips.map((c) => {
@@ -101,9 +101,35 @@ const srtTime = (seconds) => {
   return `${two(Math.floor(ms / 3600000))}:${two(Math.floor(ms / 60000) % 60)}:${two(Math.floor(ms / 1000) % 60)},${String(ms % 1000).padStart(3, '0')}`;
 };
 
+/** Rewrites every file a voice profile points at. */
+function mapVoiceFiles(profiles, file, video = file) {
+  return Object.fromEntries(Object.entries(profiles).map(([id, p]) => [id, {
+    ...p,
+    ...(p.referenceAudioPath ? { referenceAudioPath: file(p.referenceAudioPath) } : {}),
+    ...(p.character ? { character: {
+      ...p.character,
+      sourceVideo: video(p.character.sourceVideo),
+      references: (p.character.references || []).map(file),
+    } } : {}),
+  }]));
+}
+
+function mapModelFiles(models, file, video = file) {
+  return Object.fromEntries(Object.entries(models).map(([id, m]) => {
+    const audio = m.referenceAudioPath ? file(m.referenceAudioPath) : m.referenceAudioPath;
+    return [id, {
+      ...m,
+      referenceAudioPath: audio,
+      modelOrRefId: m.modelOrRefId === m.referenceAudioPath ? audio : m.modelOrRefId,
+      referenceClips: (m.referenceClips || []).map((c) => ({ ...c, path: file(c.path) })),
+      ...(m.sourceVideo ? { sourceVideo: video(m.sourceVideo) } : {}),
+    }];
+  }));
+}
+
 /** Copies the project and everything it uses into a new folder inside `parent`, with relative paths. */
 function buildPackage(parent, { assSubtitles, ...project }) {
-  const folder = path.join(parent, `${safeName(project.title || 'KdmvStudio Project')}-Package`);
+  const folder = path.join(parent, `${safeName(project.title || 'Kdmv Studio Project')}-Package`);
   const mediaDir = path.join(folder, 'media');
   const fontsDir = path.join(folder, 'fonts');
   fs.mkdirSync(mediaDir, { recursive: true });
@@ -128,8 +154,11 @@ function buildPackage(parent, { assSubtitles, ...project }) {
     ...(clip.lut?.path ? { lut: { ...clip.lut, path: take(clip.lut.path) } } : {}),
   }));
   const media = project.media?.map((item) => ({ ...item, path: take(item.path) }));
+  const speakerVoiceProfiles = project.speakerVoiceProfiles && mapVoiceFiles(project.speakerVoiceProfiles, take, (video) => copied.get(video) ?? video);
 
-  const projectFile = envelope({ ...project, clips, ...(media ? { media } : {}) });
+  const voiceModels = project.voiceModels && mapModelFiles(project.voiceModels, take, (video) => copied.get(video) ?? video);
+
+  const projectFile = envelope({ ...project, clips, ...(media ? { media } : {}), ...(speakerVoiceProfiles ? { speakerVoiceProfiles } : {}), ...(voiceModels ? { voiceModels } : {}) });
   projectFile.mediaManifest = project.clips.flatMap((original, i) => {
     if (!original.src) return [];
     let size;
@@ -164,7 +193,7 @@ async function save(win, project, filePath) {
   if (!filePath) {
     const r = await getDialog().showSaveDialog(win, {
       defaultPath: 'Untitled.capproj',
-      filters: [{ name: 'KdmvStudio Project', extensions: ['capproj'] }],
+      filters: [{ name: 'Kdmv Studio Project', extensions: ['capproj'] }],
     });
     if (r.canceled) return { ok: false };
     filePath = r.filePath;
@@ -182,6 +211,12 @@ function read(filePath) {
   for(const clip of file.project?.clips||[]) if(clip.src&&!path.isAbsolute(clip.src)) clip.src=path.resolve(projectRoot,clip.src);
   for(const clip of file.project?.clips||[]) if(clip.lut?.path&&!path.isAbsolute(clip.lut.path)) clip.lut.path=path.resolve(projectRoot,clip.lut.path);
   for(const item of file.project?.media||[]) if(item.path&&!path.isAbsolute(item.path)) item.path=path.resolve(projectRoot,item.path);
+  if (file.project?.voiceModels) {
+    file.project.voiceModels = mapModelFiles(file.project.voiceModels, (p) => (path.isAbsolute(p) ? p : path.resolve(projectRoot, p)));
+  }
+  if (file.project?.speakerVoiceProfiles) {
+    file.project.speakerVoiceProfiles = mapVoiceFiles(file.project.speakerVoiceProfiles, (p) => (path.isAbsolute(p) ? p : path.resolve(projectRoot, p)));
+  }
   for(const entry of file.mediaManifest||[]) if(entry.absolutePath&&!path.isAbsolute(entry.absolutePath)) entry.absolutePath=path.resolve(projectRoot,entry.absolutePath);
   return {
     ok: true,
@@ -194,7 +229,7 @@ function read(filePath) {
 async function open(win) {
   const r = await getDialog().showOpenDialog(win, {
     properties: ['openFile'],
-    filters: [{ name: 'KdmvStudio Project', extensions: ['capproj'] }],
+    filters: [{ name: 'Kdmv Studio Project', extensions: ['capproj'] }],
   });
   if (r.canceled) return { ok: false };
   return read(r.filePaths[0]);

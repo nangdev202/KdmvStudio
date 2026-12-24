@@ -7,21 +7,23 @@ import { useTimelineStore, type TimelineTrack } from './useTimelineStore';
 import { useMediaStore, type MediaItem } from './useMediaStore';
 import { useEditorStore } from './editorStore';
 import type { VoiceProfile } from '../types/audioGen';
+import type { VoiceModelRecord } from '../types/voiceModel';
 import type { GlossaryTerm } from '../types/projectFile';
 import type { MissingProjectMedia, RecoverySnapshot } from '../types/projectSafety';
 import { generateAssSubtitles } from '../utils/assSubtitles';
 
 export interface RecentProject { path: string; name: string; openedAt: string; }
 export type { MissingProjectMedia };
-interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; speakerVoiceProfiles?: Record<string, VoiceProfile>; glossary?: GlossaryTerm[]; markers?: TimelineMarker[]; sequences?: SavedSequence[]; }
+interface SavedProject { tracks?: TimelineTrack[]; clips: TimelineClipState[]; media?: MediaItem[]; aspectRatio?: AspectRatio; beatMarkers?: number[]; speakerVoiceProfiles?: Record<string, VoiceProfile>; glossary?: GlossaryTerm[]; markers?: TimelineMarker[]; sequences?: SavedSequence[]; voiceModels?: Record<string, VoiceModelRecord>; }
 
 const nameOf = (path: string) => fileName(path).replace(/\.capproj$/i, '');
 let activeSpeakerVoiceProfiles: Record<string, VoiceProfile> = {};
 let activeGlossary: GlossaryTerm[] = [];
+let activeVoiceModels: Record<string, VoiceModelRecord> = {};
 const defaultTracks = useTimelineStore.getState().tracks;
 const current = () => {
   const { tracks, clips, beatMarkers, markers, sequences } = useTimelineStore.getState();
-  return { tracks, clips, beatMarkers, markers, sequences, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio, speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary };
+  return { tracks, clips, beatMarkers, markers, sequences, media: useMediaStore.getState().items, aspectRatio: useEditorStore.getState().state.aspectRatio, speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary, voiceModels: activeVoiceModels };
 };
 let saved: ReturnType<typeof current> | null = current();
 
@@ -36,7 +38,8 @@ const mayDiscard = () => !isDirty() || window.confirm('Discard unsaved changes t
 function apply(project: SavedProject) {
   activeSpeakerVoiceProfiles = project.speakerVoiceProfiles ?? {};
   activeGlossary = project.glossary ?? [];
-  useProjectStore.setState({speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary, missingMedia:[]});
+  activeVoiceModels = project.voiceModels ?? {};
+  useProjectStore.setState({speakerVoiceProfiles: activeSpeakerVoiceProfiles, glossary: activeGlossary, voiceModels: activeVoiceModels, missingMedia:[]});
   const tracks = project.tracks?.length ? project.tracks : defaultTracks;
   useTimelineStore.setState({
     // projects saved before the effect track get one
@@ -64,6 +67,9 @@ interface ProjectStore {
   dismissRecovery: () => void;
   speakerVoiceProfiles: Record<string, VoiceProfile>;
   glossary: GlossaryTerm[];
+  voiceModels: Record<string, VoiceModelRecord>;
+  /** Stores or removes a record. With `replacing`, that character's earlier record for the video goes too. */
+  setVoiceModel: (id: string, model?: VoiceModelRecord, replacing?: string) => void;
   setGlossary: (terms: GlossaryTerm[]) => void;
   setSpeakerVoiceProfile: (speakerId: string, profile?: VoiceProfile) => void;
   recent: RecentProject[];
@@ -120,6 +126,13 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
     },
     speakerVoiceProfiles: {},
     glossary: [],
+    voiceModels: {},
+    setVoiceModel: (id, model, replacing) => set(state => {
+      const next = Object.fromEntries(Object.entries(state.voiceModels).filter(([key, m]) => key !== id && !(replacing && m.characterId === replacing && m.sourceVideo === model?.sourceVideo)));
+      if (model) next[id] = model;
+      activeVoiceModels = next;
+      return { voiceModels: next };
+    }),
     setGlossary: (terms) => { const glossary=terms.filter(t=>t.source.trim()&&t.translation.trim()); activeGlossary=glossary; set({glossary}); },
     setSpeakerVoiceProfile: (speakerId, profile) => set(state => { const next={...state.speakerVoiceProfiles}; if(profile) next[speakerId]=profile; else delete next[speakerId]; activeSpeakerVoiceProfiles=next; return {speakerVoiceProfiles:next}; }),
     recent: load<RecentProject[]>('kdmv.recent', []),
@@ -130,7 +143,9 @@ export const useProjectStore = create<ProjectStore>((set, get) => {
     newProject: () => {
       if (!mayDiscard()) return;
       void window.kdmv?.clearRecoverySnapshots();
-      apply({ clips: [] });
+      const defaults = useSettingsStore.getState();
+      useTimelineStore.setState(s => ({ autoDucking: { ...s.autoDucking, enabled: defaults.defaultAutoDucking } }));
+      apply({ clips: [], aspectRatio: defaults.defaultAspectRatio });
       set({ title: 'Untitled project', filePath: undefined, notice: '' });
       useEditorStore.getState().go('editor');
     },
@@ -201,7 +216,7 @@ async function restoreAtStartup() {
     if (last.length || unsaved.length) return useProjectStore.setState({ recovery: [...last, ...unsaved] });
   }
   if (session?.project?.clips) {
-    if (session.dirty && !window.confirm(`KdmvStudio recovered an unsaved ${session.title || 'project'} session. Restore it?`)) {
+    if (session.dirty && !window.confirm(`Kdmv Studio recovered an unsaved ${session.title || 'project'} session. Restore it?`)) {
       apply({ clips: [] });
       useProjectStore.setState({ title: 'Untitled project', filePath: undefined });
       store(SESSION, null);

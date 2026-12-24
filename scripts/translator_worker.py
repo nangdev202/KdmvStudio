@@ -17,6 +17,7 @@ import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -31,6 +32,7 @@ import urllib.error
 import urllib.request
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 KHMER_FONT_FAMILY = "Kantumruy Pro"
@@ -311,56 +313,636 @@ def _cuda_libraries_load() -> bool:
         return False
 
 
+def _gpu_memory_gb() -> float:
+    """Total memory of the first NVIDIA card, or 0 when it cannot be read."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        return float(out.stdout.split()[0]) / 1024
+    except Exception:
+        return 0.0
+
+
 def _select_whisper_device() -> tuple[str, str]:
     try:
         import ctranslate2  # type: ignore
 
         if ctranslate2.get_cuda_device_count() > 0 and _cuda_libraries_load():
-            # int8 weights let the large models fit a 6 GB card with room to spare
-            return "cuda", "int8_float16"
+            # int8 weights let the large models fit a 6 GB card with room to spare;
+            # on a card under 4 GB the 16-bit working values are dropped as well
+            return "cuda", "int8" if 0 < _gpu_memory_gb() < 3.5 else "int8_float16"
     except Exception:
         pass
     return "cpu", "int8"
 
 
+def _whisper_plans(device: str) -> list[tuple[str, str, int]]:
+    """(device, compute type, batch size) to try, fastest first."""
+    plans: list[tuple[str, str, int]] = []
+    if device != "cpu":
+        found, compute_type = _select_whisper_device()
+        if found == "cuda":
+            memory = _gpu_memory_gb()
+            batch = 8 if memory >= 5.5 else 4 if memory >= 3.5 else 2
+            plans += [("cuda", compute_type, batch), ("cuda", "int8", 1)]
+    return plans + [("cpu", "int8", 4)]
+
+
+def find_demucs_command(stem_python: Optional[str] = None) -> Optional[list[str]]:
+    """Finds a working Demucs invocation: preferred stem Python `-m demucs`, current Python `-m demucs`, or `demucs` CLI."""
+    import importlib.util
+
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    if stem_python and Path(stem_python).exists() and os.path.normcase(stem_python) != os.path.normcase(sys.executable):
+        probe = subprocess.run(
+            [stem_python, "-c", "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('demucs') else 1)"],
+            capture_output=True,
+            creationflags=creationflags,
+            check=False,
+        )
+        if probe.returncode == 0:
+            return [stem_python, "-m", "demucs"]
+
+    if importlib.util.find_spec("demucs") is not None:
+        return [sys.executable, "-m", "demucs"]
+
+    demucs_bin = shutil.which("demucs")
+    if demucs_bin:
+        return [demucs_bin]
+    return None
+
+
+def _find_stem_file(stem_dir: Path, stem_name: str) -> Optional[Path]:
+    if not stem_dir.is_dir():
+        return None
+    for ext in (".wav", ".flac", ".mp3"):
+        direct = stem_dir / f"{stem_name}{ext}"
+        if direct.is_file():
+            return direct
+    for child in stem_dir.rglob(f"{stem_name}.*"):
+        if child.suffix.lower() in (".wav", ".flac", ".mp3"):
+            return child
+    return None
+
+
+def isolate_dialogue_audio(
+    input_wav_16k: Path,
+    out_dir: Path,
+    *,
+    source_media: Optional[Path] = None,
+    separate_stems: bool = False,
+    vocal_isolation: str = "off",
+    bgm_detected: bool = False,
+    demucs_model: str = "htdemucs",
+    device: str = "auto",
+    ffmpeg_bin: Optional[str] = None,
+    stem_python: Optional[str] = None,
+) -> dict[str, Any]:
+    """Optional vocal/dialogue isolation pre-pass before STT.
+
+    - Uses 44.1 kHz stereo from `source_media` when running Demucs so stereo panning cues & >8 kHz frequencies are
+      preserved (fixing the 16 kHz mono Demucs mismatch), then resamples isolated vocals to 16 kHz mono for Whisper.
+    - When BGM/SFX is detected (`vocal_isolation` in `'auto'`/`'always'`) and Demucs is unavailable, runs a speech-safe
+      FFmpeg dialogue bandpass pre-pass (`85..7600 Hz`, fixed non-tracking floor) and records a warning.
+    """
+    should_isolate = separate_stems or vocal_isolation == "always" or (vocal_isolation == "auto" and bgm_detected)
+    result: dict[str, Any] = {
+        "sttWavPath": input_wav_16k,
+        "vocalsPath": None,
+        "accompanimentPath": None,
+        "applied": False,
+        "method": "none",
+        "warnings": [],
+    }
+    if not should_isolate:
+        return result
+
+    ffmpeg = find_ffmpeg(ffmpeg_bin)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    demucs_cmd = find_demucs_command(stem_python)
+
+    if demucs_cmd:
+        print("STAGE separate", file=sys.stderr, flush=True)
+        demucs_out = out_dir / "demucs_stems"
+        demucs_out.mkdir(parents=True, exist_ok=True)
+
+        demucs_input = input_wav_16k
+        if ffmpeg and source_media and source_media.is_file():
+            stereo_44k = out_dir / "source_44k_stereo.wav"
+            ext_proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(source_media),
+                    "-vn",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(stereo_44k),
+                ],
+                capture_output=True,
+                text=True,
+                creationflags=creationflags,
+                check=False,
+            )
+            if ext_proc.returncode == 0 and stereo_44k.is_file() and stereo_44k.stat().st_size > 44:
+                demucs_input = stereo_44k
+
+        cmd = [
+            *demucs_cmd,
+            "-n",
+            demucs_model,
+            "--two-stems",
+            "vocals",
+            "-o",
+            str(demucs_out),
+        ]
+        if device in ("cpu", "cuda"):
+            cmd.extend(["-d", device])
+        cmd.append(str(demucs_input))
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=creationflags, check=False)
+        if proc.returncode == 0:
+            track_dir = demucs_out / demucs_model / demucs_input.stem
+            vocals = _find_stem_file(track_dir, "vocals") or _find_stem_file(demucs_out, "vocals")
+            accompaniment = _find_stem_file(track_dir, "no_vocals") or _find_stem_file(demucs_out, "no_vocals")
+            if vocals:
+                stt_vocals = vocals
+                if ffmpeg:
+                    vocals_16k = out_dir / "vocals_16k.wav"
+                    down_proc = subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-i",
+                            str(vocals),
+                            "-vn",
+                            "-ac",
+                            "1",
+                            "-ar",
+                            "16000",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(vocals_16k),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        creationflags=creationflags,
+                        check=False,
+                    )
+                    if down_proc.returncode == 0 and vocals_16k.is_file() and vocals_16k.stat().st_size > 44:
+                        stt_vocals = vocals_16k
+                result["sttWavPath"] = stt_vocals
+                result["vocalsPath"] = vocals
+                result["accompanimentPath"] = accompaniment
+                result["applied"] = True
+                result["method"] = "demucs"
+                return result
+        else:
+            tail = (proc.stderr or "").strip()[-320:]
+            print(f"[worker] Demucs exited with {proc.returncode}, falling back: {tail}", file=sys.stderr)
+            result["warnings"].append("Demucs vocal separation failed; fell back to alternate audio pre-processing.")
+    elif separate_stems:
+        result["warnings"].append("Background music separation skipped: Demucs is not installed (pip install demucs).")
+
+    # Fallback dialogue bandpass pre-pass when BGM/SFX is present and Demucs could not run
+    if ffmpeg and (vocal_isolation in ("auto", "always") or bgm_detected):
+        bandpass_wav = out_dir / "dialogue_prepass_16k.wav"
+        bp_proc = subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(source_media if (source_media and source_media.is_file()) else input_wav_16k),
+                "-vn",
+                "-af",
+                "highpass=f=85,lowpass=f=7600,afftdn=nr=8:nf=-38:tn=0",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                str(bandpass_wav),
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=creationflags,
+            check=False,
+        )
+        if bp_proc.returncode == 0 and bandpass_wav.is_file() and bandpass_wav.stat().st_size > 44:
+            result["sttWavPath"] = bandpass_wav
+            result["applied"] = True
+            result["method"] = "ffmpeg-bandpass"
+            if not demucs_cmd:
+                result["warnings"].append(
+                    "BGM/SFX detected; applied FFmpeg dialogue bandpass pre-pass (install demucs for neural vocal isolation)."
+                )
+    return result
+
+
+def _offset_rescued_segments(segments: Iterable[Any], offset_s: float, chunk_idx: int) -> list[Any]:
+    out: list[Any] = []
+    for seg in segments:
+        text = str(getattr(seg, "text", "") or "").strip()
+        if not text:
+            continue
+        words = []
+        for w in getattr(seg, "words", None) or []:
+            words.append(
+                SimpleNamespace(
+                    word=w.word,
+                    start=round(offset_s + float(w.start), 3),
+                    end=round(offset_s + float(w.end), 3),
+                    probability=getattr(w, "probability", None),
+                )
+            )
+        out.append(
+            SimpleNamespace(
+                start=round(offset_s + float(seg.start), 3),
+                end=round(offset_s + float(seg.end), 3),
+                text=text,
+                words=words or None,
+                avg_logprob=getattr(seg, "avg_logprob", None),
+                no_speech_prob=getattr(seg, "no_speech_prob", None),
+                compression_ratio=getattr(seg, "compression_ratio", None),
+                chunk_index=chunk_idx,
+            )
+        )
+    return out
+
+
+def non_overlapping_groups(chunks: list[dict[str, float]]) -> list[list[dict[str, float]]]:
+    """faster-whisper asserts when the clips add up to more than the audio, as overlapping ones can."""
+    groups: list[list[dict[str, float]]] = []
+    for chunk in chunks:
+        for group in groups:
+            if chunk["start"] >= group[-1]["end"] - 1e-6:
+                group.append(chunk)
+                break
+        else:
+            groups.append([chunk])
+    return groups
+
+
+def transcribe_adaptive(
+    model_size: str, audio_path: str, device: str = "auto", cpu_threads: int = 0, **kwargs: Any
+) -> tuple[Any, Any, str]:
+    """faster-whisper in batches with configurable VAD, overlapping chunk stitching, and multi-temperature rescue.
+    A card that runs out of memory hands the job to the next plan.
+
+    Returns (segments, info, what ran it). Attaches `info.kdmv_diagnostics` for Debug/QC reporting.
+    """
+    from faster_whisper import BatchedInferencePipeline, WhisperModel  # type: ignore
+    from faster_whisper.audio import decode_audio  # type: ignore
+
+    from stt_engines import is_credit
+    from speech_timing import (
+        SAMPLE_RATE,
+        detect_bgm_or_sfx,
+        energy_speech_regions,
+        full_audio_chunks,
+        merge_region_lists,
+        join_regions,
+        speech_regions,
+        stitch_overlapping_segments,
+        timed_lines,
+    )
+
+    high_recall = bool(kwargs.pop("high_recall", False))
+    use_vad = kwargs.pop("vad_filter", True) is not False
+    vad_parameters = kwargs.pop("vad_parameters", None)
+    kwargs.pop("word_timestamps", None)
+    chunk_length_s = float(kwargs.pop("chunk_length_s", 20.0))
+    default_overlap = 2.0 if high_recall else 1.0
+    raw_overlap = kwargs.pop("chunk_overlap_s", None)
+    chunk_overlap_s = float(default_overlap if raw_overlap is None else raw_overlap)
+    precomputed_bgm = kwargs.pop("bgm_info", None)
+    isolated_voice = bool(kwargs.pop("isolated_voice", False))
+
+    lang = kwargs.get("language")
+    # Khmer UTF-8 triples every code point with shared prefix bytes, inflating zlib compression_ratio above 2.4
+    kwargs.setdefault("compression_ratio_threshold", 3.6 if high_recall else (3.0 if lang in ("km", None) else 2.6))
+    kwargs.setdefault("no_speech_threshold", 0.85 if high_recall else 0.70)
+    if high_recall:
+        kwargs["log_prob_threshold"] = None
+    else:
+        kwargs.setdefault("log_prob_threshold", -1.2)
+    kwargs.setdefault("condition_on_previous_text", False)
+
+    threads = cpu_threads or min(10, max(2, (os.cpu_count() or 4) - 2))
+    audio = decode_audio(audio_path)
+    duration = len(audio) / float(SAMPLE_RATE)
+
+    vad_found: list[tuple[float, float]] = []
+    if use_vad and duration > 0:
+        vad_found = speech_regions(audio, high_recall=high_recall, vad_parameters=vad_parameters)
+    # what the neural detector alone calls a voice, without any loudness fallback
+    voice_found = speech_regions(audio, vad_parameters=vad_parameters) if high_recall and vad_found else vad_found
+    if isolated_voice and use_vad and duration > 0:
+        # With the music taken out, anything loud is someone speaking, including the faint or echoing
+        # lines the detector passes over. Quieter limits than this start inventing text in the residue.
+        vad_found = merge_region_lists(vad_found, energy_speech_regions(audio, rms_db_threshold=-32.0), 0.25)
+
+    bgm_info = precomputed_bgm or detect_bgm_or_sfx(audio, vad_regions=vad_found, sample_rate=SAMPLE_RATE)
+
+    if vad_found:
+        chunks = join_regions(
+            vad_found,
+            gap=0.65 if high_recall else 0.60,
+            longest=chunk_length_s,
+            overlap=chunk_overlap_s,
+            audio_duration=duration,
+        )
+        fit_regions = vad_found
+    elif duration > 0:
+        # Never drop 100% of a recording when Silero VAD misses soft or BGM-masked speech
+        chunks = full_audio_chunks(duration, longest=chunk_length_s, overlap=max(1.5, chunk_overlap_s))
+        fit_regions = [(0.0, duration)]
+    else:
+        info = SimpleNamespace(
+            language=lang,
+            language_probability=0.0,
+            duration=0.0,
+            kdmv_diagnostics={
+                "audio": audio,
+                "duration": 0.0,
+                "vad_regions": [],
+                "chunks": [],
+                "overlap_events": [],
+                "rescue_count": 0,
+                "bgm_info": bgm_info,
+            },
+        )
+        return iter(()), info, "empty audio"
+
+    plans = _whisper_plans(device)
+    for number, (target, compute_type, batch) in enumerate(plans, start=1):
+        try:
+            model = WhisperModel(model_size, device=target, compute_type=compute_type, cpu_threads=threads)
+            pipeline = BatchedInferencePipeline(model=model)
+            raw_segments: list[Any] = []
+            info = None
+            for group in non_overlapping_groups(chunks):
+                options = dict(kwargs)
+                if info is not None:
+                    options["language"] = info.language
+                segments_gen, group_info = pipeline.transcribe(
+                    audio,
+                    batch_size=batch,
+                    clip_timestamps=group,
+                    vad_filter=False,
+                    without_timestamps=False,
+                    word_timestamps=True,
+                    **options,
+                )
+                # Materialize here so CUDA OOM is caught for CPU fallback and per-chunk rescue can inspect gaps
+                raw_segments.extend(segments_gen)
+                info = info or group_info
+            raw_segments.sort(key=lambda s: (s.start, s.end))
+
+            rescue_count = 0
+            if chunks:
+                by_chunk: list[list[Any]] = [[] for _ in chunks]
+                for seg in raw_segments:
+                    seek = getattr(seg, "seek", None)
+                    if seek is not None:
+                        off = float(seek) / 100.0
+                        c_idx = min(range(len(chunks)), key=lambda i: abs(chunks[i]["start"] - off))
+                    else:
+                        c_idx = min(
+                            range(len(chunks)),
+                            key=lambda i: abs(0.5 * (chunks[i]["start"] + chunks[i]["end"]) - 0.5 * (seg.start + seg.end)),
+                        )
+                    tagged = SimpleNamespace(
+                        start=seg.start,
+                        end=seg.end,
+                        text=seg.text,
+                        words=seg.words,
+                        avg_logprob=getattr(seg, "avg_logprob", None),
+                        no_speech_prob=getattr(seg, "no_speech_prob", None),
+                        compression_ratio=getattr(seg, "compression_ratio", None),
+                        seek=seek,
+                        chunk_index=c_idx,
+                    )
+                    by_chunk[c_idx].append(tagged)
+
+                # Multi-temperature rescue for voiced chunks that greedy batched decode left blank or looped
+                if high_recall or vad_found:
+                    resolved_lang = getattr(info, "language", None) or lang
+                    for c_idx, ch in enumerate(chunks):
+                        c_dur = ch["end"] - ch["start"]
+                        if c_dur < 0.35:
+                            continue
+                        existing = [s for s in by_chunk[c_idx] if str(s.text or "").strip()]
+                        looped = any((getattr(s, "compression_ratio", 0.0) or 0.0) > 3.8 for s in existing)
+                        needs_rescue = (not existing and (high_recall or bool(vad_found))) or (high_recall and looped)
+                        if not needs_rescue:
+                            continue
+                        i0 = max(0, int(round(ch["start"] * SAMPLE_RATE)))
+                        i1 = min(len(audio), int(round(ch["end"] * SAMPLE_RATE)))
+                        if i1 - i0 < int(0.25 * SAMPLE_RATE):
+                            continue
+                        rescued_iter, _ = model.transcribe(
+                            audio[i0:i1],
+                            language=resolved_lang,
+                            beam_size=kwargs.get("beam_size", 5),
+                            vad_filter=False,
+                            word_timestamps=True,
+                            temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
+                            condition_on_previous_text=False,
+                            no_speech_threshold=None,
+                            log_prob_threshold=None,
+                            compression_ratio_threshold=None,
+                            initial_prompt=kwargs.get("initial_prompt"),
+                        )
+                        rescued = _offset_rescued_segments(rescued_iter, ch["start"], c_idx)
+                        if rescued:
+                            by_chunk[c_idx] = rescued
+                            rescue_count += 1
+
+                ordered_raw = [seg for group in by_chunk for seg in group]
+            else:
+                ordered_raw = raw_segments
+
+            stitched, overlap_events = stitch_overlapping_segments(ordered_raw, chunks)
+            # a subtitle credit where only loudness suggested speech was never spoken
+            final_lines = [
+                line for line in timed_lines(stitched, fit_regions)
+                if not is_credit(line.text) or any(line.start < b and line.end > a for a, b in voice_found)
+            ]
+
+            info.kdmv_diagnostics = {
+                "audio": audio,
+                "duration": duration,
+                "vad_regions": vad_found,
+                "chunks": chunks,
+                "overlap_events": overlap_events,
+                "rescue_count": rescue_count,
+                "bgm_info": bgm_info,
+            }
+            ran = f"{target} ({compute_type}, batch={batch}, threads={threads})"
+            return iter(final_lines), info, ran
+        except (RuntimeError, MemoryError, OSError) as error:
+            if target == "cpu" or number == len(plans):
+                raise
+            print(f"Whisper could not run on the graphics card ({error}); trying again.", file=sys.stderr, flush=True)
+    raise RuntimeError("Whisper could not be started.")
+
+
+def screen_segments(video_path: str, ffmpeg_bin: Optional[str]) -> list[tuple[float, float, str]]:
+    """The subtitles shown in the picture, or [] when the video has none or they cannot be read."""
+    import screen_subtitles
+
+    if not screen_subtitles.available():
+        emit_log("WARN", "Subtitles on screen cannot be read: pip install rapidocr-onnxruntime.")
+        return []
+    ffmpeg = find_ffmpeg(ffmpeg_bin)
+    try:
+        meta = probe_video_metadata(video_path, ffmpeg)
+        width, height, duration = int(meta["width"]), int(meta["height"]), float(meta["durationSec"])
+        if not (width and height and duration):
+            return []
+        emit_progress(8, "Looking for subtitles in the picture…")
+        if not screen_subtitles.has_subtitles(video_path, ffmpeg, width, height, duration):
+            emit_log("INFO", "No subtitles found in the picture; listening to the speech instead.")
+            return []
+        emit_log("INFO", "This video shows its subtitles: reading them for the exact words and times.")
+        lines = screen_subtitles.read_subtitles(
+            video_path, ffmpeg, width, height, duration,
+            lambda share: emit_progress(10 + int(share * 85), f"Reading subtitles on screen… {int(share * 100)}%"),
+        )
+    except Exception as error:  # speech recognition still works
+        emit_log("WARN", f"Reading the subtitles failed ({error}); listening to the speech instead.")
+        return []
+    if not screen_subtitles.covers_the_speech(lines, duration):
+        emit_log("INFO", f"Only {len(lines)} subtitle(s) found in the picture; listening to the speech instead.")
+        return []
+    return lines
+
+
 def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
+    from speech_timing import SAMPLE_RATE, build_qc_report, detect_bgm_or_sfx
+
     video_path = str(payload["videoPath"])
     model_size = str(payload.get("modelSize") or "small")
     source_language = str(payload.get("sourceLanguage") or "auto")
     ffmpeg_bin = payload.get("ffmpegBinary")
+    high_recall = bool(payload.get("highRecall", False))
+    vocal_isolation = str(payload.get("vocalIsolation") or "auto")
+    vad_cfg = dict(payload.get("vadConfig") or {})
+    chunk_cfg = dict(payload.get("chunkConfig") or {})
+    low_conf_threshold = float(payload.get("lowConfidenceThreshold") or 0.45)
     work_root = Path(payload.get("workDir") or tempfile.gettempdir()) / "kdmv_translator"
     work_root.mkdir(parents=True, exist_ok=True)
 
-    emit_progress(5, "Extracting 16kHz mono WAV audio…")
-    emit_log("INFO", f"Extracting 16kHz mono WAV audio from '{Path(video_path).name}'…")
+    # Screen OCR only reads CJK burned-in text; never skip audio STT for non-CJK languages or High-Recall mode
+    allow_screen_ocr = (
+        payload.get("readScreenText") is not False
+        and not high_recall
+        and source_language in ("", "auto", "zh", "ja", "ko")
+    )
+    shown = screen_segments(video_path, ffmpeg_bin) if allow_screen_ocr else []
 
-    wav_path = work_root / f"audio_{int(time.time() * 1000)}.wav"
-    extracted_wav = extract_audio_to_wav(video_path, str(wav_path), ffmpeg_bin)
+    provided_audio = payload.get("audioPath")
+    if provided_audio and Path(str(provided_audio)).is_file():
+        emit_progress(5, "Preparing isolated vocal audio…")
+        wav_path = work_root / f"audio_{int(time.time() * 1000)}.wav"
+        extracted_wav = extract_audio_to_wav(str(provided_audio), str(wav_path), ffmpeg_bin)
+        pre_isolated = True
+    else:
+        emit_progress(5, "Extracting 16kHz mono WAV audio…")
+        emit_log("INFO", f"Extracting 16kHz mono WAV audio from '{Path(video_path).name}'…")
+        wav_path = work_root / f"audio_{int(time.time() * 1000)}.wav"
+        extracted_wav = extract_audio_to_wav(video_path, str(wav_path), ffmpeg_bin)
+        pre_isolated = False
+
     wav_mb = extracted_wav.stat().st_size / (1024 * 1024)
     emit_progress(20, "Audio extracted. Loading Whisper model…")
     emit_log("SUCCESS", f"Audio extracted ({wav_mb:.2f} MB, 16kHz mono WAV).")
 
+    if shown:
+        from voice_gender import analyze_speakers_and_gender
+
+        found = []
+        for number, (start, end, text) in enumerate(shown, start=1):
+            item: dict[str, Any] = {
+                "index": number, "startSec": start, "endSec": end, "originalText": text, "khmerText": "",
+                "status": "Transcribed", "audioPath": None, "audioDurationSec": 0.0, "appliedSpeed": 1.0,
+            }
+            found.append(item)
+            emit({"type": "segment", "segment": item})
+        analyzed_shown = analyze_speakers_and_gender(str(extracted_wav), found, prefix="CHAR")
+        by_idx_shown = {int(s["index"]): s for s in analyzed_shown["segments"]}
+        for item in found:
+            sp = by_idx_shown.get(int(item["index"]))
+            if sp:
+                if sp.get("speaker"):
+                    item["speaker"] = sp["speaker"]
+                if sp.get("speakerId"):
+                    item["speakerId"] = sp["speakerId"]
+                item["gender"] = sp["gender"]
+                item["genderConfidence"] = sp["genderConfidence"]
+                item["pitchHz"] = sp["pitchHz"]
+        emit({"type": "speakers_detected", "speakers": analyzed_shown["segments"], "characters": analyzed_shown["characters"]})
+        emit_progress(100, f"Subtitles read ({len(found)} segments)")
+        emit_log("SUCCESS", f"Read {len(found)} subtitle(s) from the picture.")
+        language = "zh" if source_language in ("", "auto") else source_language
+        return {
+            "segments": found,
+            "characters": analyzed_shown["characters"],
+            "detectedLanguage": language,
+            "extractedAudioPath": str(extracted_wav),
+        }
+
     try:
-        from faster_whisper import WhisperModel  # type: ignore
+        import faster_whisper  # type: ignore # noqa: F401
+        from faster_whisper.audio import decode_audio  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
             "faster-whisper is not installed. Install scripts/requirements.txt in .venv."
         ) from exc
 
-    device, compute_type = _select_whisper_device()
+    stt_wav = extracted_wav
+    isolation_applied = pre_isolated
+    isolation_method = "demucs" if pre_isolated else "none"
+    bgm_info: Optional[dict[str, Any]] = None
+    if not pre_isolated and vocal_isolation in ("auto", "always"):
+        raw_audio = decode_audio(str(extracted_wav))
+        bgm_info = detect_bgm_or_sfx(raw_audio, sample_rate=SAMPLE_RATE)
+        if vocal_isolation == "always" or bgm_info["bgm_detected"]:
+            emit_progress(24, "Isolating dialogue from background music/SFX…")
+            emit_log("INFO", f"BGM/SFX detected (SNR {bgm_info['snr_db']} dB); running vocal isolation pre-pass…")
+            iso = isolate_dialogue_audio(
+                extracted_wav,
+                work_root / f"iso_{int(time.time() * 1000)}",
+                source_media=Path(video_path),
+                vocal_isolation=vocal_isolation,
+                bgm_detected=bool(bgm_info["bgm_detected"]),
+                ffmpeg_bin=ffmpeg_bin,
+                stem_python=payload.get("stemPython"),
+            )
+            stt_wav = Path(iso["sttWavPath"])
+            isolation_applied = bool(iso["applied"])
+            isolation_method = str(iso["method"])
+            for w_msg in iso.get("warnings") or []:
+                emit_log("WARN", w_msg)
+
     prof = payload.get("deviceProfile") or {}
     cpu_threads = int(prof.get("whisperThreads") or min(10, max(2, (os.cpu_count() or 4) - 2)))
     beam_size = 1 if model_size in ("tiny", "base") else (3 if model_size == "small" else 5)
-    emit_log(
-        "INFO",
-        f"Loading faster-whisper '{model_size}' on {device} ({compute_type}, threads={cpu_threads}, beam={beam_size})…",
-    )
-    model = WhisperModel(
-        model_size,
-        device=device,
-        compute_type=compute_type,
-        cpu_threads=cpu_threads,
-    )
+    emit_log("INFO", f"Loading faster-whisper '{model_size}' (beam={beam_size}, high_recall={high_recall})…")
+    if model_size in ("tiny", "base"):
+        emit_log("WARN", f"'{model_size}' is the least accurate model. Choose large-v3-turbo for correct text.")
 
     lang_arg: Optional[str] = None if source_language in ("", "auto") else source_language
     emit_progress(30, "Transcribing speech with Whisper…")
@@ -369,16 +951,39 @@ def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
         f"Transcribing speech (language={'auto-detect' if lang_arg is None else lang_arg})…",
     )
 
-    segments_iter, info = model.transcribe(
-        str(extracted_wav),
+    vad_params: dict[str, Any] = {
+        "min_silence_duration_ms": int(vad_cfg.get("minSilenceDurationMs") or (550 if high_recall else 400)),
+    }
+    if vad_cfg.get("vadThreshold") is not None:
+        vad_params["threshold"] = float(vad_cfg["vadThreshold"])
+    if vad_cfg.get("minSpeechDurationMs") is not None:
+        vad_params["min_speech_duration_ms"] = int(vad_cfg["minSpeechDurationMs"])
+    if vad_cfg.get("speechPadMs") is not None:
+        vad_params["speech_pad_ms"] = int(vad_cfg["speechPadMs"])
+
+    initial_prompt = (
+        "以下是普通话对白，使用简体中文和标点符号。"
+        if lang_arg == "zh"
+        else ("សួស្តី នេះជាភាសាខ្មែរ។" if lang_arg == "km" else None)
+    )
+
+    segments_iter, info, ran_on = transcribe_adaptive(
+        model_size,
+        str(stt_wav),
+        cpu_threads=cpu_threads,
         language=lang_arg,
         vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 400},
+        vad_parameters=vad_params,
+        high_recall=high_recall,
+        chunk_length_s=float(chunk_cfg.get("chunkLengthSec") or 20.0),
+        chunk_overlap_s=chunk_cfg.get("chunkOverlapSec"),
+        bgm_info=bgm_info,
+        isolated_voice=isolation_method == "demucs",
         beam_size=beam_size,
-        # a punctuated Mandarin opening makes Whisper write simplified Chinese with punctuation
-        initial_prompt="以下是普通话对白，使用简体中文和标点符号。" if lang_arg == "zh" else None,
+        initial_prompt=initial_prompt,
         condition_on_previous_text=False,
     )
+    emit_log("INFO", f"Whisper is running on {ran_on}.")
 
     detected_lang = getattr(info, "language", None) or (lang_arg or "unknown")
     lang_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
@@ -393,6 +998,17 @@ def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
         text = (raw_seg.text or "").strip()
         if not text:
             continue
+        avg_lp = getattr(raw_seg, "avg_logprob", None)
+        conf = round(max(0.0, min(1.0, float(os.environ.get("_KDMV_PROB_SCALE", "1")) * (__import__("math").exp(float(avg_lp))))), 3) if avg_lp is not None else None
+        seg_words = [
+            {
+                "text": str(getattr(w, "word", "") or "").strip(),
+                "startSec": round(float(getattr(w, "start", raw_seg.start)), 3),
+                "endSec": round(float(getattr(w, "end", raw_seg.end)), 3),
+            }
+            for w in (getattr(raw_seg, "words", None) or [])
+            if str(getattr(w, "word", "") or "").strip()
+        ]
         seg_item = {
             "index": len(collected) + 1,
             "startSec": round(float(raw_seg.start), 3),
@@ -403,15 +1019,68 @@ def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
             "audioPath": None,
             "audioDurationSec": 0.0,
             "appliedSpeed": 1.0,
+            "words": seg_words,
+            "confidence": conf,
+            "noSpeechProb": getattr(raw_seg, "no_speech_prob", None),
+            "compressionRatio": getattr(raw_seg, "compression_ratio", None),
+            "lowConfidence": bool(conf is not None and conf < low_conf_threshold),
         }
         collected.append(seg_item)
         emit({"type": "segment", "segment": seg_item})
 
         if total_duration > 0:
-            pct = 30 + int(min(1.0, seg_item["endSec"] / total_duration) * 69)
+            pct = 30 + int(min(1.0, seg_item["endSec"] / total_duration) * 62)
         else:
-            pct = min(98, 30 + len(collected) * 2)
+            pct = min(92, 30 + len(collected) * 2)
         emit_progress(pct, f"Transcribing… ({len(collected)} segments)")
+
+    characters: list[dict[str, Any]] = []
+    if collected:
+        from voice_gender import analyze_speakers_and_gender
+
+        emit_progress(94, "Detecting speakers & voice gender…")
+        analyzed = analyze_speakers_and_gender(str(stt_wav), collected, prefix="CHAR")
+        characters = analyzed["characters"]
+        by_idx = {int(s["index"]): s for s in analyzed["segments"]}
+        for seg_item in collected:
+            sp = by_idx.get(int(seg_item["index"]))
+            if sp:
+                if sp.get("speaker"):
+                    seg_item["speaker"] = sp["speaker"]
+                if sp.get("speakerId"):
+                    seg_item["speakerId"] = sp["speakerId"]
+                seg_item["gender"] = sp["gender"]
+                seg_item["genderConfidence"] = sp["genderConfidence"]
+                seg_item["pitchHz"] = sp["pitchHz"]
+        emit({"type": "speakers_detected", "speakers": analyzed["segments"], "characters": characters})
+        summary_parts = [f"{c['speakerId']} ({c['gender']}, {int(round(c['confidence'] * 100))}%)" for c in characters]
+        if summary_parts:
+            emit_log("INFO", f"Detected {len(characters)} speaker(s): {', '.join(summary_parts)}.")
+
+    diag = getattr(info, "kdmv_diagnostics", None) or {}
+    qc_report = build_qc_report(
+        mode="high-recall" if high_recall else "standard",
+        audio=diag.get("audio"),
+        audio_duration_s=total_duration,
+        vad_regions=diag.get("vad_regions") or [],
+        segments=collected,
+        bgm_info=diag.get("bgm_info") or bgm_info,
+        vocal_isolation_applied=isolation_applied,
+        vocal_isolation_method=isolation_method,
+        chunks_processed=len(diag.get("chunks") or []),
+        overlap_events=diag.get("overlap_events") or [],
+        rescue_decoded_chunks=int(diag.get("rescue_count") or 0),
+        low_confidence_threshold=low_conf_threshold,
+    )
+    if qc_report["lowConfidenceCount"] > 0 or any(
+        f["reason"] in ("whisper-empty-region", "vad-unvoiced-gap-with-energy")
+        for f in qc_report["flaggedIntervals"]
+    ):
+        emit_log(
+            "INFO",
+            f"QC summary: {qc_report['lowConfidenceCount']} low-confidence segment(s) preserved, "
+            f"{len(qc_report['flaggedIntervals'])} interval(s) flagged for review.",
+        )
 
     emit_progress(100, f"Transcription complete ({len(collected)} segments)")
     if collected:
@@ -424,8 +1093,10 @@ def action_transcribe(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "segments": collected,
+        "characters": characters,
         "detectedLanguage": str(detected_lang),
         "extractedAudioPath": str(extracted_wav),
+        "qcReport": qc_report,
     }
 
 
@@ -806,7 +1477,13 @@ def _get_voxcpm_model(model_path: str, device: str, denoise: bool = False) -> An
     if device and device != "auto":
         kwargs["device"] = device
     try:
-        model = VoxCPM.from_pretrained(model_path, **kwargs)
+        try:
+            model = VoxCPM.from_pretrained(model_path, **kwargs)
+        except RuntimeError as error:
+            if "out of memory" not in str(error).lower() or device == "cpu":
+                raise
+            emit_log("WARN", "The graphics card is too small for VoxCPM2; loading it on the processor (much slower).")
+            model = VoxCPM.from_pretrained(model_path, load_denoiser=denoise, device="cpu")
     except TypeError:
         # Older/newer voxcpm builds may not accept device kwarg directly
         model = VoxCPM.from_pretrained(model_path, load_denoiser=denoise)
@@ -1058,6 +1735,14 @@ def synthesize_and_fit_segment(
 
     pitch = "+0Hz"
     slot = str(seg.get("speaker") or "")
+    # a character with a voice of its own comes before the general male / female one
+    character = str(seg.get("speakerId") or "")
+    # a voice chosen for this one line by hand wins over the character's copied voice
+    picked = f"model:{seg.get('voiceModelId')}"
+    if seg.get("voiceModelId") and picked in (voices or {}):
+        slot = picked
+    elif character and character in (voices or {}) and not seg.get("voiceOverride"):
+        slot = character
     profile = (voices or {}).get(slot)
     if profile and provider == "edge_tts":
         voice, pitch = str(profile["voice"]), str(profile.get("pitch") or pitch)
@@ -1412,6 +2097,17 @@ def arrange_clips(ffmpeg: str, clips: list[tuple[float, str]], work_dir: Path) -
     return placed
 
 
+def voiced_clips(segments: list[dict[str, Any]]) -> list[tuple[float, str]]:
+    """Each line's Khmer audio and when it starts. A song keeps its original singing, so it has none."""
+    from character_voices import is_singing
+
+    return [
+        (float(s["startSec"]), str(s["audioPath"]))
+        for s in segments
+        if s.get("audioPath") and Path(str(s["audioPath"])).exists() and not is_singing(s)
+    ]
+
+
 def action_mix_audio(payload: dict[str, Any]) -> dict[str, Any]:
     """Render all timestamped dubbed Khmer clips into one synced WAV track for the Timeline Editor."""
     ffmpeg = find_ffmpeg(payload.get("ffmpegBinary"))
@@ -1423,11 +2119,7 @@ def action_mix_audio(payload: dict[str, Any]) -> dict[str, Any]:
         max((float(s["endSec"]) for s in segments), default=1.0),
         1.0,
     )
-    dubbed_clips = [
-        (float(s["startSec"]), str(s["audioPath"]))
-        for s in segments
-        if s.get("audioPath") and Path(str(s["audioPath"])).exists()
-    ]
+    dubbed_clips = voiced_clips(segments)
     if not dubbed_clips:
         raise RuntimeError("No dubbed Khmer audio clips found. Generate Khmer voice first.")
 
@@ -1490,11 +2182,7 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
     burn_subs = bool(payload.get("burnSubtitles", False))
     fonts_dir = payload.get("fontsDir")
 
-    dubbed_clips = [
-        (float(s["startSec"]), str(s["audioPath"]))
-        for s in segments
-        if s.get("audioPath") and Path(str(s["audioPath"])).exists()
-    ]
+    dubbed_clips = voiced_clips(segments)
     if not dubbed_clips:
         raise RuntimeError("No dubbed Khmer audio clips found. Click 'Generate Khmer Voice' first.")
 
@@ -1651,50 +2339,109 @@ def action_export(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def action_detect_voices(payload: dict[str, Any]) -> dict[str, Any]:
-    from voice_gender import classify_segments
+    from speech_timing import SAMPLE_RATE, detect_bgm_or_sfx
+    from voice_gender import _read_wav_mono, analyze_speakers_and_gender
 
     segments = list(payload.get("segments") or [])
     if not segments:
         raise ValueError("Transcribe or import the lines first.")
     work_root = Path(payload.get("workDir") or tempfile.gettempdir()) / "kdmv_translator"
     work_root.mkdir(parents=True, exist_ok=True)
-    emit_progress(60, "Listening for male and female voices…")
+    emit_progress(45, "Extracting audio for speaker & gender analysis…")
+    ffmpeg_bin = payload.get("ffmpegBinary")
+    source_path = str(payload["audioPath"])
     wav = work_root / f"voices_{int(time.time() * 1000)}.wav"
-    extract_audio_to_wav(str(payload["audioPath"]), str(wav), payload.get("ffmpegBinary"))
+    extract_audio_to_wav(source_path, str(wav), ffmpeg_bin)
+    iso_dir = work_root / f"voices_iso_{int(time.time() * 1000)}"
     try:
-        speakers = classify_segments(str(wav), segments)
+        analysis_wav = wav
+        samples, rate = _read_wav_mono(str(wav))
+        bgm = detect_bgm_or_sfx(samples, sample_rate=rate or SAMPLE_RATE)
+        if bgm.get("bgm_detected"):
+            emit_progress(65, "Filtering background music before voice detection…")
+            iso = isolate_dialogue_audio(
+                wav,
+                iso_dir,
+                source_media=Path(source_path),
+                vocal_isolation="auto",
+                bgm_detected=True,
+                ffmpeg_bin=ffmpeg_bin,
+                stem_python=payload.get("stemPython"),
+            )
+            analysis_wav = Path(iso["sttWavPath"])
+        emit_progress(80, "Clustering speakers and estimating voice gender…")
+        analyzed = analyze_speakers_and_gender(str(analysis_wav), segments, prefix="CHAR")
     finally:
         wav.unlink(missing_ok=True)
-    emit_progress(100, f"Voices matched for {len(speakers)} line(s)")
-    return {"speakers": speakers}
+        shutil.rmtree(iso_dir, ignore_errors=True)
+    emit_progress(100, f"Speakers & gender matched for {len(analyzed['segments'])} line(s)")
+    return {"speakers": analyzed["segments"], "characters": analyzed["characters"]}
+
+
+def action_character_voices(payload: dict[str, Any]) -> dict[str, Any]:
+    from character_voices import build_character_voices, voice_from_clips
+
+    ffmpeg = find_ffmpeg(payload.get("ffmpegBinary"))
+    if not ffmpeg:
+        raise RuntimeError("FFmpeg is required to cut the voice samples.")
+    base = Path(payload.get("workDir") or tempfile.gettempdir()) / "kdmv_translator" / "characters"
+    if payload.get("clips"):
+        return voice_from_clips([str(c) for c in payload["clips"]], str(payload.get("characterId") or "voice"), base / "chosen", ffmpeg)
+    vocals = str(payload["audioPath"])
+    folder = hashlib.sha1(vocals.encode("utf-8")).hexdigest()[:10]
+    out_dir = base / folder
+    emit_progress(50, "Recording each character's voice…")
+    music = str(payload.get("musicPath") or "") or None
+    made = build_character_voices(list(payload.get("segments") or []), vocals, out_dir, ffmpeg, music)
+    emit_progress(100, f"Voice models ready for {len(made['voices'])} character(s)")
+    return made
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="KdmvStudio AI Translator Studio worker")
-    parser.add_argument("--action", required=True, choices=["probe", "transcribe", "translate", "tts_preview", "dub_all", "mix_audio", "export", "detect_voices"])
-    parser.add_argument("--payload", required=True, help="Path to JSON payload file")
+    parser.add_argument("--serve", action="store_true", help="Stay running so the voice model is loaded once.")
+    parser.add_argument("--action", choices=["probe", "transcribe", "translate", "tts_preview", "dub_all", "mix_audio", "export", "detect_voices", "character_voices"])
+    parser.add_argument("--payload", help="Path to JSON payload file")
     args = parser.parse_args()
+    if args.serve:
+        return serve()
+    if not args.action or not args.payload:
+        parser.error("--action and --payload are required")
+    return run_action(args.action, args.payload)
 
+
+def serve() -> int:
+    """Reads one {"action", "payload"} request per line until the app closes the pipe."""
+    for line in sys.stdin:
+        if line.strip():
+            request = json.loads(line)
+            run_action(str(request["action"]), str(request["payload"]))
+    return 0
+
+
+def run_action(action: str, payload_path: str) -> int:
     try:
-        payload = json.loads(Path(args.payload).read_text(encoding="utf-8"))
-        if args.action == "probe":
+        payload = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+        if action == "probe":
             data = probe_video_metadata(payload["filePath"], payload.get("ffmpegBinary"))
-        elif args.action == "transcribe":
+        elif action == "transcribe":
             data = action_transcribe(payload)
-        elif args.action == "translate":
+        elif action == "translate":
             data = action_translate(payload)
-        elif args.action == "detect_voices":
+        elif action == "detect_voices":
             data = action_detect_voices(payload)
-        elif args.action == "tts_preview":
+        elif action == "character_voices":
+            data = action_character_voices(payload)
+        elif action == "tts_preview":
             data = action_tts_preview(payload)
-        elif args.action == "dub_all":
+        elif action == "dub_all":
             data = action_dub_all(payload)
-        elif args.action == "mix_audio":
+        elif action == "mix_audio":
             data = action_mix_audio(payload)
-        elif args.action == "export":
+        elif action == "export":
             data = action_export(payload)
         else:
-            raise ValueError(f"Unknown action: {args.action}")
+            raise ValueError(f"Unknown action: {action}")
 
         emit({"type": "result", "data": data})
         return 0

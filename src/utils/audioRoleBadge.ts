@@ -18,6 +18,7 @@ export function classifyAudioRole(
 ): AudioRole {
   const explicitRole = (clip as TimelineClip & { audioRole?: AudioRole }).audioRole;
   if (explicitRole) return explicitRole;
+  if (clip.id?.startsWith('vo-') || ('cueId' in clip && clip.cueId)) return 'dialogue';
 
   const haystack = `${track.name ?? ''} ${clip.name ?? ''}`.toLowerCase();
   if (

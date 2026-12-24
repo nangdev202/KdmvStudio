@@ -23,6 +23,17 @@ describe('online VoxCPM2', () => {
     expect(calls[2].init.headers).toEqual({});
   });
 
+  it('speaks a character from its description where the server takes no voice sample', async () => {
+    let body: any;
+    const fetchImpl = (async (_url: string, init: any) => { body = JSON.parse(init.body); return audio; }) as any;
+    const character = { sourceVideo: 'film.mp4', references: [], seconds: 8, spans: [], method: 'description' as const, fineTuned: false as const };
+    await synthesizeRemoteVoice(
+      { url: 'http://localhost:8000/v1/audio/speech', type: 'openai', fetchImpl },
+      { text: 'Hi', profile: { provider: 'voxcpm2_remote', mode: 'clone', referenceAudioPath: 'me.wav', designPrompt: 'old monk', character } }
+    );
+    expect(body.input).toBe('(old monk)Hi');
+  });
+
   it('sends a plain speech request to vLLM-Omni and refuses cloning', async () => {
     let body: any;
     const fetchImpl = (async (_url: string, init: any) => { body = JSON.parse(init.body); return audio; }) as any;

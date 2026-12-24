@@ -1,5 +1,6 @@
 import { AudioLines, Captions, Clock, Download, HelpCircle, Keyboard, Languages, Mic, Music, Palette, Settings, Sparkles, Sticker, Wand2, type LucideIcon } from 'lucide-react';
 import { PageShell } from './PageShell';
+import { BatchDub } from '../components/BatchDub';
 import { useEditorStore, type EditorRequest, type Page } from '../store/editorStore';
 import { useT } from '../i18n';
 
@@ -36,6 +37,7 @@ export function ToolsPage() {
   return (
     <PageShell title={tr('Tools')}>
       <div className="hm-wrap">
+        <BatchDub />
         {GROUPS.map(([title, tools]) => (
           <section key={title} className="tools-group">
             <h3>

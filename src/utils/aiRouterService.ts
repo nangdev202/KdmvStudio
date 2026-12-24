@@ -17,6 +17,7 @@ export async function runCapabilityRoute<T>(
 ): Promise<{ value: T; provider: AiProvider; attempts: RouteAttempt[] }> {
   const providers = orderedProviders(route);
   const attempts: RouteAttempt[] = [];
+  let errorCode: unknown;
   const sleep = options.sleep ?? wait;
   for (const provider of providers) {
     const handler = handlers[provider];
@@ -41,6 +42,7 @@ export async function runCapabilityRoute<T>(
         return { value, provider, attempts };
       } catch (error) {
         if (options.signal?.aborted) throw Object.assign(new Error('AI request cancelled.'), { code: 'CANCELLED' });
+        errorCode = (error as { errorCode?: unknown }).errorCode;
         const entry = { provider, attempt: attempt + 1, error: message(error) };
         attempts.push(entry);
         if (attempt < Math.max(0, route.retries)) {
@@ -55,6 +57,6 @@ export async function runCapabilityRoute<T>(
     }
   }
   const error = new Error(attempts.length ? attempts.map(a => `${a.provider}: ${a.error}`).join(' · ') : 'No provider is configured for this capability.');
-  Object.assign(error, { attempts });
+  Object.assign(error, { attempts, errorCode });
   throw error;
 }

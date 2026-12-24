@@ -69,6 +69,22 @@ export function planPipelineTimeline(
       color: '#B85D19',
     };
     const styled = before ?? applyPreset(base, captionPresets[0]);
+    const preserveHeardWords =
+      cue.words &&
+      cue.words.length > 1 &&
+      cue.sourceText.trim() === cue.khmerText.trim() &&
+      cue.endSec > cue.startSec;
+    const scaledWords = preserveHeardWords
+      ? cue.words!.map((w) => {
+          const ratioStart = Math.max(0, Math.min(1, (w.start - cue.startSec) / (cue.endSec - cue.startSec)));
+          const ratioEnd = Math.max(ratioStart, Math.min(1, (w.end - cue.startSec) / (cue.endSec - cue.startSec)));
+          return {
+            word: w.word,
+            start: Number((place.start + ratioStart * place.duration).toFixed(3)),
+            end: Number(Math.max(place.start + ratioStart * place.duration + 0.02, place.start + ratioEnd * place.duration).toFixed(3)),
+          };
+        })
+      : segmentKhmerWords(cue.khmerText, place.start, place.start + place.duration);
     return {
       ...styled,
       trackId: captionTrack,
@@ -78,8 +94,12 @@ export function planPipelineTimeline(
       duration: place.captionDuration,
       outPoint: styled.inPoint + place.captionDuration,
       captionLanguage: 'km' as const,
-      captionWords: segmentKhmerWords(cue.khmerText, place.start, place.start + place.duration),
+      captionWords: scaledWords,
       speakerId: cue.speakerId,
+      detectedGender: cue.gender,
+      genderConfidence: cue.genderConfidence,
+      speakerPitchHz: cue.pitchHz,
+      asrConfidence: cue.asrConfidence,
       groupId: cue.groupId,
     };
   });

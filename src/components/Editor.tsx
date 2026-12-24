@@ -107,6 +107,8 @@ export function Editor() {
   const { title, notice, setTitle, newProject, saveProject, openProject, collectProject } = useProjectStore();
   const previewArea = useRef<HTMLDivElement>(null);
   const tracksScroll = useRef<HTMLDivElement>(null);
+  const marqueeStart = useRef<{ x: number; y: number; additive: boolean } | null>(null);
+  const [marquee, setMarquee] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const fileMenuRef = useRef<HTMLDivElement>(null);
   const timeline = useTimelineStore();
@@ -476,7 +478,7 @@ export function Editor() {
           <button className="brand brand-link" title="Home" onClick={() => go('home')}>
             <div className="brandmark">K</div>
             <span>
-              Kdmv<b>Studio</b>
+              Kdmv <b>Studio</b>
             </span>
           </button>
 
@@ -1020,6 +1022,33 @@ export function Editor() {
             ref={tracksScroll}
             style={{ '--tick': `${px(tickStep)}px` } as React.CSSProperties}
             onScroll={(e) => { if (trackLabels.current) trackLabels.current.scrollTop = e.currentTarget.scrollTop; }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !(e.target as HTMLElement).closest('.track') || (e.target as HTMLElement).closest('.clip,button')) return;
+              const box = e.currentTarget.getBoundingClientRect();
+              marqueeStart.current = { x: e.clientX - box.left + e.currentTarget.scrollLeft, y: e.clientY - box.top + e.currentTarget.scrollTop, additive: e.shiftKey || e.ctrlKey || e.metaKey };
+              if (!marqueeStart.current.additive) useTimelineStore.setState({ selection: [], selectedClipId: null });
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setMarquee({ left: marqueeStart.current.x, top: marqueeStart.current.y, width: 0, height: 0 });
+            }}
+            onPointerMove={(e) => {
+              const start = marqueeStart.current;
+              if (!start) return;
+              const box = e.currentTarget.getBoundingClientRect();
+              const x = e.clientX - box.left + e.currentTarget.scrollLeft;
+              const y = e.clientY - box.top + e.currentTarget.scrollTop;
+              const rect = { left: Math.min(start.x, x), top: Math.min(start.y, y), width: Math.abs(x - start.x), height: Math.abs(y - start.y) };
+              setMarquee(rect);
+              if (rect.width < 3 && rect.height < 3) return;
+              const screenRect = { left: box.left + rect.left - e.currentTarget.scrollLeft, top: box.top + rect.top - e.currentTarget.scrollTop, right: box.left + rect.left - e.currentTarget.scrollLeft + rect.width, bottom: box.top + rect.top - e.currentTarget.scrollTop + rect.height };
+              const hits = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('.track .clip')).filter((el) => {
+                const r = el.getBoundingClientRect();
+                return r.left < screenRect.right && r.right > screenRect.left && r.top < screenRect.bottom && r.bottom > screenRect.top;
+              }).map((el) => (el as HTMLElement).dataset.clipId).filter((id): id is string => !!id);
+              const ids = [...new Set([...(start.additive ? useTimelineStore.getState().selection : []), ...hits])];
+              useTimelineStore.setState({ selection: ids, selectedClipId: ids.at(-1) ?? null });
+            }}
+            onPointerUp={(e) => { if (!marqueeStart.current) return; marqueeStart.current = null; setMarquee(null); if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId); }}
+            onPointerCancel={() => { marqueeStart.current = null; setMarquee(null); }}
           >
             <div className="ruler" style={{ width: px(total) }} onPointerDown={startScrubRuler}>
               <TimelineMarkerFlags px={px} />
@@ -1053,6 +1082,7 @@ export function Editor() {
                 <CompoundBlocks clips={timeline.clips.filter((c) => c.trackId === track.id)} />
               </div>
             ))}
+            {marquee && <div className="timeline-marquee" style={marquee} />}
             <div className="beat-markers" style={{ height: rowsHeight }}>
               {timeline.beatMarkers.map((b) => (
                 <i key={b} style={{ left: px(b) }} />

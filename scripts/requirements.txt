@@ -1,5 +1,7 @@
 edge-tts>=6.1.12
 gTTS>=2.5.1
-faster-whisper>=1.0.3
+faster-whisper>=1.1.0
+# reads subtitles burned into the picture
+rapidocr-onnxruntime>=1.3
 # newer releases of av dropped an argument faster-whisper still passes
 av>=11,<17

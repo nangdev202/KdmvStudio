@@ -146,7 +146,7 @@ export function TranslateTab({ captions, targets, scope, onStatus, onTranslated 
             <option value="replace">{tr("Replace primary subtitle text")}</option>
           </select>
         </label>
-        <label className="studio-field" style={{marginTop:10}}><span>{tr("Project glossary / term locks (one source = translation per line)")}</span><textarea className="studio-textarea" rows={4} value={glossaryDraft} placeholder={'KdmvStudio = KdmvStudio\nvoiceover = សំឡេងនិយាយ'} onChange={e=>{setGlossaryDraft(e.target.value);setGlossary(e.target.value.split(/\r?\n/).map(line=>{const i=line.indexOf('=');return i<0?{source:'',translation:''}:{source:line.slice(0,i).trim(),translation:line.slice(i+1).trim()};}));}}/></label>
+        <label className="studio-field" style={{marginTop:10}}><span>{tr("Project glossary / term locks (one source = translation per line)")}</span><textarea className="studio-textarea" rows={4} value={glossaryDraft} placeholder={'Kdmv Studio = Kdmv Studio\nvoiceover = សំឡេងនិយាយ'} onChange={e=>{setGlossaryDraft(e.target.value);setGlossary(e.target.value.split(/\r?\n/).map(line=>{const i=line.indexOf('=');return i<0?{source:'',translation:''}:{source:line.slice(0,i).trim(),translation:line.slice(i+1).trim()};}));}}/></label>
       </div>
 
       <p className="studio-subnote">
